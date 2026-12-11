@@ -2189,7 +2189,8 @@ impl Osd {
         } else {
             next
         };
-        match self.state.target.clone() {
+        // 这一发调的是应用还是设备：应用的音效响度要跟着它自己的新音量走。
+        let app_target = match self.state.target.clone() {
             OsdTarget::Device => {
                 let unmute = config
                     .unmute
@@ -2201,6 +2202,7 @@ impl Osd {
                         unmute,
                     });
                 }
+                false
             }
             OsdTarget::App { key, .. } => {
                 let unmute = config
@@ -2211,13 +2213,22 @@ impl Osd {
                     volume: raw,
                     unmute,
                 });
+                true
             }
-        }
+        };
         if (next - display).abs() > 0.0001 {
-            crate::platform::sound::step(
-                &config,
-                crate::config::VolumeGesture::HoverScroll,
-            );
+            if app_target {
+                crate::platform::sound::step_app(
+                    &config,
+                    crate::config::VolumeGesture::HoverScroll,
+                    raw,
+                );
+            } else {
+                crate::platform::sound::step(
+                    &config,
+                    crate::config::VolumeGesture::HoverScroll,
+                );
+            }
         }
         let (percent, db) = readouts(next, config.use_logarithmic_volume, min_db);
         self.state.percent = percent;
@@ -2268,7 +2279,8 @@ impl Osd {
         let unmute = config
             .unmute
             .allows(crate::config::VolumeGesture::Drag, increase);
-        match self.state.target.clone() {
+        // 同上：拖的是应用那根条，音效响度就跟着那个应用的音量走。
+        let app_target = match self.state.target.clone() {
             OsdTarget::Device => {
                 if let Some(device_id) = self.default_device_id() {
                     self.engine.send(AudioCommand::SetDeviceVolume {
@@ -2277,6 +2289,7 @@ impl Osd {
                         unmute,
                     });
                 }
+                false
             }
             OsdTarget::App { key, .. } => {
                 self.engine.send(AudioCommand::SetAppVolume {
@@ -2284,10 +2297,19 @@ impl Osd {
                     volume: raw,
                     unmute,
                 });
+                true
             }
-        }
+        };
         if (display - self.state.fraction).abs() > 0.0001 {
-            crate::platform::sound::step(&config, crate::config::VolumeGesture::Drag);
+            if app_target {
+                crate::platform::sound::step_app(
+                    &config,
+                    crate::config::VolumeGesture::Drag,
+                    raw,
+                );
+            } else {
+                crate::platform::sound::step(&config, crate::config::VolumeGesture::Drag);
+            }
         }
         let (percent, db) = readouts(display, config.use_logarithmic_volume, min_db);
         self.state.percent = percent;

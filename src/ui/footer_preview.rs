@@ -31,11 +31,12 @@ use crate::{
     ui::{icon, theme},
 };
 
-/// 页脚的三段尺寸，和 `windows::flyout::footer` 一字不差：
-/// 左右内边距、按钮间距、按钮高度。改那边记得同步这里，否则「1:1」就成了大概齐。
+/// 页脚的两段尺寸，和 `windows::flyout::footer` 一字不差：左右内边距、按钮间距。
+/// 改那边记得同步这里，否则「1:1」就成了大概齐。
+///
+/// 按钮高度不在这儿：它跟着 `footer.icon_size` 变，由 `FooterMetrics` 一起算出来。
 const PAD_X: f32 = 14.0;
 const GAP: f32 = 2.0;
-const BTN_H: f32 = 22.0;
 
 /// 预览里「面板其余部分」那条示意带的高度：只为让这块看着是面板的底边。
 const BAND_H: f32 = 22.0;
@@ -93,7 +94,6 @@ pub fn footer_preview(
     on_refresh: Rc<dyn Fn(&mut Window, &mut App)>,
 ) -> AnyElement {
     let vertical = config.panel_layout.is_vertical();
-    let scale = crate::windows::flyout::panel_scale(config);
 
     // 当前这一帧页脚上都有谁 —— 顺序就是渲染顺序，命中判定要的也是这份。
     let mut left: Vec<&'static FooterItemSpec> = Vec::new();
@@ -119,13 +119,15 @@ pub fn footer_preview(
     let left_ids: Rc<Vec<&'static str>> = Rc::new(left.iter().map(|spec| spec.id).collect());
     let right_ids: Rc<Vec<&'static str>> = Rc::new(right.iter().map(|spec| spec.id).collect());
 
+    // 图标大小和真面板同一份算法，不然预览就不是「1:1」了。
+    let metrics = crate::windows::flyout::FooterMetrics::of(config);
     let mut left_row = div().flex().items_center().gap(px(GAP));
     for spec in &left {
-        left_row = left_row.child(preview_slot(spec, lang, vertical, scale, state));
+        left_row = left_row.child(preview_slot(spec, metrics, state));
     }
     let mut right_row = div().flex().items_center().gap(px(GAP));
     for spec in &right {
-        right_row = right_row.child(preview_slot(spec, lang, vertical, scale, state));
+        right_row = right_row.child(preview_slot(spec, metrics, state));
     }
 
     // 页脚本体：和真面板一样，两拨各自保序、两头对齐（只剩一拨时贴自己那边）。
@@ -340,9 +342,7 @@ pub fn unplaced_tray(
 /// 页脚上的一个按钮 + 一层「量尺寸」的透明底 + 悬停时右上角那个 ×。
 fn preview_slot(
     spec: &'static FooterItemSpec,
-    lang: Lang,
-    compact: bool,
-    scale: f32,
+    metrics: crate::windows::flyout::FooterMetrics,
     state: &FooterPreviewState,
 ) -> AnyElement {
     let id = spec.id;
@@ -354,9 +354,9 @@ fn preview_slot(
         .id(gpui::SharedString::from(format!("footer-preview-{id}")))
         .relative()
         .flex_none()
-        .h(px(BTN_H))
+        .h(px(metrics.button))
         .when(!dragging, |style| style.cursor_pointer())
-        .child(preview_button(spec, lang, compact, scale))
+        .child(preview_button(spec, metrics))
         .child(
             gpui::canvas(
                 move |bounds, _, _| {
@@ -398,15 +398,16 @@ fn preview_slot(
 /// 点、拖全交给窗口级监听按坐标判。
 fn preview_button(
     spec: &'static FooterItemSpec,
-    lang: Lang,
-    compact: bool,
-    scale: f32,
+    metrics: crate::windows::flyout::FooterMetrics,
 ) -> AnyElement {
     let color = theme::text_tertiary();
+    // 双按钮右半宽 / 分隔线高：和 `flyout::radio_pair_button` 同一套算法。
+    let expand_w = metrics.expand_width();
+    let divider_h = (12.0 * metrics.icon / 13.0).round().clamp(9.0, 18.0);
     match spec.id {
-        // WiFi / 蓝牙是「双按钮」：左半开关、中间一条竖线、右半展开箭头。
-        "wifi" | "bluetooth" => div()
-            .h(px(BTN_H))
+        // WiFi / 蓝牙 / 热点是「双按钮」：左半开关、中间一条竖线、右半展开箭头。
+        "wifi" | "bluetooth" | "hotspot" => div()
+            .h(px(metrics.button))
             .flex()
             .flex_none()
             .items_center()
@@ -415,48 +416,38 @@ fn preview_button(
             .child(
                 div()
                     .h_full()
-                    .w(px(BTN_H))
+                    .w(px(metrics.button))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(spec.icon, 13.0, color)),
+                    .child(icon(spec.icon, metrics.draw_size(spec.icon), color)),
             )
             .child(
                 div()
                     .w(px(1.))
-                    .h(px(12.))
+                    .h(px(divider_h))
                     .flex_none()
                     .bg(theme::border()),
             )
             .child(
                 div()
                     .h_full()
-                    .w(px(16.))
+                    .w(px(expand_w))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("chevron-down", 11.0, theme::text_tertiary())),
+                    .child(icon("chevron-down", metrics.chevron, theme::text_tertiary())),
             )
             .into_any_element(),
         _ => {
-            let mut button = div()
-                .h(px(BTN_H))
+            let button = div()
+                .size(px(metrics.button))
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_center()
                 .rounded(px(theme::RADIUS_SMALL))
-                .child(icon(spec.icon, 13.0, color));
-            if spec.label && !compact {
-                button = button.px(px(8.0)).gap(px(5.0)).child(
-                    div()
-                        .text_size(px(11.0 * scale))
-                        .text_color(color)
-                        .child(lang.pick(spec.zh, spec.en)),
-                );
-            } else {
-                button = button.w(px(BTN_H));
-            }
+                .child(icon(spec.icon, metrics.draw_size(spec.icon), color));
             button.into_any_element()
         }
     }

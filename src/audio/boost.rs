@@ -12,7 +12,8 @@
 //! 1. `ActivateAudioInterfaceAsync` + `VAD\Process_Loopback` 按 pid 抓这个进程的
 //!    音频（Win10 2004+）。process loopback 按**进程**抓，跟设备无关。
 //! 2. 把原会话的音量压到 [`ATTEN`]（在它**自己那台设备**的会话表上压），否则会听到两份。
-//! 3. 自己开一个渲染流到**同一个端点**，采样乘上 `增益 / ATTEN`、削顶，再写出去。
+//! 3. 自己开一个渲染流到**同一个端点**，抓到的采样先乘回被压下去的那一份，再交给
+//!    [`Normalizer`]（增益、硬保护、抬降都在它里面），最后写出去。
 //!
 //! 第 2、3 步都必须认设备：应用被面板指到耳机之后，它的会话只存在于耳机那台
 //! 端点上。以前一律用 `GetDefaultAudioEndpoint`，结果放大的那一份从音箱出来，
@@ -37,14 +38,29 @@
 //!
 //! **但上表不是所有进程都成立**：实测 Dopus 播放视频、飞书开会时，会话被压到 2%
 //! （回读确认过），抓到的峰值仍是满幅 —— 这些进程的捕获点在会话音量**之前**。
-//! 那种进程按上表乘 50 倍就是「满幅原声 × 50」：0.25 峰值的内容直接推出满幅方波，
-//! 三五阶谐波到 17%，听感就是「一开均衡又响又炸」。
+//! 所以这一层**不假设捕获点在音量哪一侧**，也不去「反算该乘几倍」：压到 2% 只是
+//! 让原声让位，乘多少**完全交给响度均衡自己做**。
 //!
-//! 所以这一版**不再假设捕获点在音量哪一侧**。引擎只告诉流「这一路最多能输出多响」
-//! （`BoostTarget::cap` = 内容峰值 × 增益，已经钳在目标以下），流自己每块量一次
-//! **捕获信号的真实峰值**，按它反算该乘多少（`next_gain`）：捕获在音量之后就自动
-//! 乘 50，之前就自动乘 1，两种进程都精确落在同一个输出峰值上。`1 / ATTEN` 那条
-//! 「先压到 2% 再补 50 倍」的放大链从信号通路上彻底拿掉了；`ratio` 只留作诊断。
+//! # 增益从哪来：PotPlayer 的 `CAudioNormalizer`
+//!
+//! 以前这里是两段式：引擎每 15ms 读会话电平表算一个「这一路最多能输出多响」，流再
+//! 按块峰值反算增益。两个回路抢同一个目标值，块与块之间电平就跳 —— 听感是爆音和
+//! 高频重复音。现在整条通路的算法**整个换成 PotPlayer `CAudioNormalizer` 的等价实现**
+//! （[`super::normalizer`]，字段偏移和常量都是从它 35MB 的主程序里反汇编出来的）：
+//!
+//! * 引擎只告诉流「目标峰值占满幅多少」（[`BoostTarget::target`]），不再算增益；
+//! * 喂进去之前先把样本乘回「我们自己压下去的那一份」（按 `seen_ratio` 实测反算，
+//!   0.02 → 乘 50，1 → 不乘）：我们抓到的不是节目本身，乘回来响度均衡看到的
+//!   才是节目本身；
+//! * 开流时按实测内容峰值播种一次增益（`Normalizer::prime`），不然从 1.0 爬到
+//!   几十倍要十几秒；
+//! * 之后样本按 2048 帧切块交给 [`Normalizer::process`]，增益恒定在块内，只是
+//!   缩放，不添谐波；撞到 30000/32768 的硬保护线时它在同一段里就把增益降下来
+//!   重算，不会有一个样本削出去；
+//! * 抬 / 降都是「一格 1/256」，靠 4096 格的投票表累计 —— 内容持续偏轻才抬，
+//!   偶尔一个重音只让投票往回走一格，不会把整段拉下来。
+//!
+//! 2% 那条放大链（先压到 2% 再补 50 倍）从信号通路上彻底拿掉了；`ratio` 只留作诊断。
 //!
 //! # 已知代价（都是这条路绕不过去的）
 //!
@@ -52,13 +68,14 @@
 //! * 受 DRM 保护的内容抓不到（只剩静音）；
 //! * 独占模式（ASIO / 独占 WASAPI）的应用抓不到，这里会报失败并退回原音量。
 //!
-//! 只有 `max_gain > 1.0` 且算出来的增益真的超过 1.0 时才会走到这里，默认不开。
+//! 只有响度均衡开着、且这个应用确实在出声（电平过 `MIN_PEAK`）时才会走到这里，
+//! 默认关闭。
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
     },
     time::{Duration, Instant},
@@ -84,8 +101,23 @@ use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{GUID, Interface, Ref, implement};
 
 use super::com::{self, ComApartment};
+use super::normalizer::Normalizer;
 
 use windows::Win32::Media::Audio::WAVEFORMATEX;
+
+/// 诊断：`BOLUME_DUMP=1` 时把写进渲染缓冲的 f32 交错样本存到工作目录的
+/// `out.pcm`（2 声道 / 48000 Hz / 32 位浮点小端）。判断「爆音 / 重复音」
+/// 只能看真实波形 —— 电平表既看不出相位，也分不清「削顶」和「表打满」。
+static DUMP: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+fn dump_enabled() -> bool {
+    // 计划任务起的常驻实例拿不到 shell 的环境变量，所以认**哨兵文件**
+    // （和 `trace.on` 一个路子）。只判一次，之后走缓存。
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("BOLUME_DUMP").is_some() || std::path::Path::new("dump.on").exists()
+    })
+}
 
 /// 轮询节拍。shared mode 的最小周期就是 10ms 上下，再密也只是空转。
 const TICK: Duration = Duration::from_millis(8);
@@ -112,28 +144,14 @@ const GUARD_TIGHT_EVERY: Duration = Duration::from_millis(60);
 /// 压不下去；给几轮重试，比立刻关流（听感就是「开了均衡没反应」）强。
 const ATTEN_TRIES: u8 = 12;
 const ATTEN_RETRY_EVERY: Duration = Duration::from_millis(30);
-/// 接管流输出的峰值上限。
+/// 响度均衡增益定点位数的默认值（1.0 = `1 << 8`）。
 ///
-/// 引擎给的目标最高到 `CLIP_LEVEL * 0.99 ≈ 0.9069`，而 `soften` 的拐点在 0.916
-/// —— 两者只差 1%。限幅只要有一丝误差就会进波形压缩（谐波失真，听感是「糊、
-/// 炸」），所以这里再留 2% 余量：输出峰值按在 0.89，`soften` 永远不参与。
-const OUT_CEIL: f32 = 0.89;
-/// 一块（≈24ms）里增益往「放开」方向走多远（向目标逼近的比例，约 200ms 走完）。
-///
-/// 只对「放」平滑：这一块的真实峰值变小了，增益慢慢抬，不然安静段一进来就是
-/// 一次「抽吸」。往「压」的方向必须**立即到位** —— 慢一块这一块的峰值就过线了，
-/// 而输出端不再有削波兜底（见 [`next_gain`]）。
-const GAIN_RISE_PER_BLOCK: f32 = 0.12;
-/// 判定「这一块有内容」的捕获峰值下限（-120dB，只挡纯静音）。
-///
-/// 捕获点在会话音量之后时，0.02 峰值的内容抓出来只有 `2e-4` —— 门槛必须足够低，
-/// 否则安静的内容会被当成静音、增益停在上一块的值上不动。
-const MIN_BLOCK_PEAK: f32 = 1e-6;
-/// 相对捕获信号的增益上限（+54dB）。
-///
-/// 捕获点可能在 2% 之后（要把 50 倍补回来），再乘 AGC 的 4 倍是 200 —— 给到 512
-/// 只是为了不误伤极安静的素材；真正限制输出的是 `cap`，不是这个数。
-const MAX_BLOCK_GAIN: f32 = 512.0;
+/// PotPlayer 的 `CAudioNormalizer` 构造时就是 8（一格 = 1/256 ≈ 0.39%），
+/// 也是 Bolume 配置里「音量变化级别」的默认值 —— 两边是同一个旋钮，所以引擎
+/// 会把它经 [`BoostTarget::shift`] 传下来，这里只当兜底。
+const NORM_SHIFT: u32 = 8;
+/// 响度均衡的帧长（毫秒），对应 Bolayer 的 `dynaudnorm=f=500`。
+const NORM_FRAME_MS: u32 = 500;
 /// 开声之前先攒多少毫秒的数据（见 `Stream::out_started`）。
 const PREFILL_MS: u32 = 40;
 /// 建流失败后多久再试（应用可能只是暂时不出声 / 设备在切）。
@@ -141,31 +159,55 @@ const RETRY_AFTER: Duration = Duration::from_secs(10);
 /// 接管期间把原会话压到多少（压 0 / 静音会让捕获变哑，见模块文档）。
 ///
 /// 2% = -34dB：原声残留相对接管后的输出约 -41dB，听不出来。乘多少补回来不由
-/// 这个数决定 —— 流按捕获信号的真实峰值反算（[`next_gain`]），2% 只是「原声
-/// 让位」的深度。
+/// 这个数决定 —— 增益是响度均衡自己按样本峰值积出来的，2% 只是「原声让位」的
+/// 深度。捕获点在音量之前的进程（Dopus / 飞书）抓到的仍是满幅，那种进程压这个
+/// 数只影响原声残留，不影响接管流。
 pub(crate) const ATTEN: f32 = 0.02;
-/// 写过 [`ATTEN`] 之后静音多久再放声。
+/// 写过 [`ATTEN`] 之后等多久才开始量「压之后」的能量。
 ///
 /// 音量写下去到捕获流里反映出来有几十毫秒延迟，这段里抓到的还是压之前的满幅
-/// 数据。现在按真实峰值算增益，这段不会炸了（增益会小 50 倍），但**电平会跳**：
-/// 压下去之后同一段内容突然需要 50 倍，控制环要从头追一遍。固定等这么久，
-/// 比「看见峰值变小才放行」可靠 —— 后者会被内容里的静音间隙骗过。
-const COMP_WINDOW: Duration = Duration::from_millis(150);
+/// 数据。把它算进「压之后」那一份，量出来的前后能量比就接近 1（实测 1.10），
+/// 于是会以为捕获点在会话音量**之前**、不去乘回 50 —— 接管流只能从 1 倍慢爬到
+/// 一百多倍，听感是开头好几秒特别轻。
+const SETTLE: Duration = Duration::from_millis(90);
+/// 等到 [`SETTLE`] 之后，再量多长一段的峰值比。
+///
+/// 只取峰值，所以不用长：几十毫秒就够抓到一个真实峰值。这一段越长，开播时
+/// 「原声已经压下去了、接管流还没出声」的空洞就越长（实测 226ms 已经能听出来），
+/// 所以压到 50ms。
+const MEASURE: Duration = Duration::from_millis(50);
+/// 最多等这么久：内容刚好在这两百毫秒里安静下来时不能一直卡着不出声。
+const SETTLE_MAX: Duration = Duration::from_millis(900);
+/// 喂给响度均衡之前最多把 [`ATTEN`] 乘回来多少（1 / 2% = 50）。
+///
+/// 捕获点落在会话音量**之后**的进程（大多数）抓到的是压过的那一份，乘回来才是
+/// 节目本身；落在**之前**的（Dopus / 飞书）抓到的本来就是原声，再乘 50 就是
+/// 50 倍过量 —— 硬保护线虽然能在同一段里把增益降回去，但那一下是几十毫秒的
+/// 削波，正是要消灭的东西。所以倍数按实测的 [`Stream::seen_ratio`] 反算：
+/// 0.02 → 乘 50，1 → 不乘，量不准就退回 1（宁可开头轻几秒，也别炸）。
+const UNDUE_MAX: f32 = 1.0 / ATTEN;
+/// 开流播种的下限（`1 / 256`，也就是一格）。
+///
+/// 上限不在这里：硬保护一块之内能拉回的倍数跟 `shift` 绑着，由
+/// [`Normalizer::prime_ceiling`] 现算，`prime` 自己会钳。
+const PRIME_MIN: f32 = 1.0 / 256.0;
 
 /// 引擎发给接管线程的一条目标。
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoostTarget {
     pub pid: u32,
-    /// 这条流**允许输出的峰值**（线性幅度，0–1）。
+    /// 这条流要输出的**目标峰值**（线性幅度，0–1）。
     ///
-    /// 引擎按 AGC 的估算给：内容峰值 × 增益，再钳到目标（≤ 0.9069）以下。
-    /// 流自己量捕获信号的真实峰值，反算出该乘多少让它正好落在这个高度
-    /// （见 [`next_gain`]）—— 所以这里不再是「乘几倍」。
+    /// 直接交给 [`Normalizer::configure`] 当「目标峰值百分比」用：它自己按块
+    /// 看样本峰值、一格一格把增益走到这个高度，不再需要谁在外面先算一个
+    /// 「该乘几倍」（那套两段式正是以前块边界跳电平的来源）。
+    pub target: f32,
+    /// 增益的定点小数位数（一格走 `1 / 2^shift`）。
     ///
-    /// 以前传的是 `gain / ATTEN`（最高 200 倍），前提是捕获点在会话音量之后。
-    /// 捕获点在前面的进程（Dopus / 飞书）抓到的是满幅原声，乘 200 直接削成方波：
-    /// 音质和音量一起炸。传「该有多响」比传「乘几倍」稳，也绕开了那个假设。
-    pub cap: f32,
+    /// 就是配置里的「音量变化级别」，也是 PotPlayer `sub_180F38500` 的第 4 个
+    /// 参数。默认 8（一格 1/256）。改它时 `Normalizer` 会按旧精度重标定增益，
+    /// 所以中途换档不会让声音突然变响。
+    pub shift: u32,
     /// 这个应用的声音现在在哪台端点上（`None` = 系统默认设备）。
     ///
     /// 引擎从会话扫描里拿到的是**会话实际挂着的设备**，也就是应用被指定到哪台
@@ -433,11 +475,14 @@ impl Hub {
             }
         }
 
-        // 目标峰值随时在变（算法每 15ms 调一次）。钳在 `OUT_CEIL` 以下：
-        // 超过它就会进 `soften` 的波形压缩，那是谐波失真。
+        // 目标峰值随时在变（算法每 15ms 调一次），换算成 Normalizer 的目标
+        // 百分比推给它。这里只改「目标」，不再改「这一块乘几倍」—— 增益是
+        // Normalizer 内部一格一格积出来的，外面插手就会跳。
         for target in &self.targets {
             if let Some(stream) = self.streams.get_mut(&target.pid) {
-                stream.cap = target.cap.clamp(0.0, OUT_CEIL);
+                let wanted = target.target.clamp(0.0, 1.0);
+                stream.target = wanted;
+                stream.norm.configure(threshold_of(wanted), true, stream.shift);
             }
         }
 
@@ -504,13 +549,18 @@ impl Hub {
                 dead.push(*pid);
             }
         }
-        // 每秒一行诊断：`cap` 是这一秒捕获到的峰值，`heard` 是压之前捕获到的峰值，
-        // `vol` 是回读到的会话音量，`ratio` 是压完之后量到的能量比。
+        // 每秒一行诊断：`heard` 是捕获到的峰值（压之前那一份），`heard_peak` 是
+        // 压完之后这一秒的捕获峰值，`vol` 是回读到的会话音量，`ratio` 是压完之后
+        // 量到的能量比。
         //
         // 三种组合各说明一件事：
-        // * `cap ≈ heard × ATTEN`、`vol = 0.02`、`ratio ≈ 0.02` → 捕获在音量之后；
-        // * `cap ≈ heard`、`vol = 0.02`、`ratio ≈ 1` → 捕获在音量之前（乘 50 会削顶）；
-        // * `cap` 满幅、`vol = 1.0` → 会话被抬回去了（或者音频跑到了别的 pid）。
+        // * `cappeak ≈ heard × ATTEN`、`vol = 0.02`、`ratio ≈ 0.02` → 捕获在音量之后；
+        // * `cappeak ≈ heard`、`vol = 0.02`、`ratio ≈ 1` → 捕获在音量之前；
+        // * `cappeak` 满幅、`vol = 1.0` → 会话被抬回去了（或者音频跑到了别的 pid）。
+        //
+        // `gain` 是 Normalizer 当前的增益（`ups/downs` 是它累计抬过 / 降过几格，
+        // `held` 是卡在保护线上重算的次数）；`out` 是这一秒真写进渲染缓冲的峰值，
+        // 应该约等于 `cappeak × gain`。
         for stream in self.streams.values_mut() {
             if stream.diag_at.elapsed() < Duration::from_secs(1) {
                 continue;
@@ -518,14 +568,19 @@ impl Hub {
             let vol = session_volume(&self.enumerator, stream.device_id.as_deref(), stream.pid)
                 .unwrap_or(-1.0);
             crate::platform::hotkey::trace(&format!(
-                "boost level pid {} cappeak={:.4} out={:.4} heard={:.4} vol={vol:.3} ratio={:.3} target={:.3} gain={:.3} zero={}",
+                "boost level pid {} cappeak={:.4} out={:.4} heard={:.4} vol={vol:.3} ratio={:.3} target={:.3} thresh={} blk={:.4} gain={:.3} moves={} held={} gaveup={} zero={}",
                 stream.pid,
                 stream.cap_peak,
                 stream.out_peak,
                 stream.heard_peak,
                 stream.seen_ratio,
-                stream.cap,
-                stream.lim,
+                stream.target,
+                stream.norm.threshold(),
+                stream.norm.last().peak,
+                stream.norm.gain(),
+                stream.norm.steps().0,
+                stream.norm.steps().1,
+                stream.norm.steps().2,
                 stream.zero_pending
             ));
             stream.diag_at = Instant::now();
@@ -608,36 +663,43 @@ struct Stream {
     pending_target: u32,
     ring: VecDeque<f32>,
     ring_cap: usize,
-    /// 这一块要输出的峰值（由引擎按 AGC 估算给，恒 ≤ [`OUT_CEIL`]）。
-    cap: f32,
-    /// 这一块实际乘的增益（相对**捕获信号**，由 [`next_gain`] 按真实峰值算）。
+    /// 目标峰值（0–1）。每拍由引擎更新，`pump` 时同步进 [`Self::norm`]。
+    target: f32,
+    /// 增益的定点位数（见 [`BoostTarget::shift`]）。
+    shift: u32,
+    /// 响度均衡本体：PotPlayer `CAudioNormalizer` 的等价实现。
     ///
-    /// 块与块之间可以差很多（内容一响一轻），但块内恒定 —— 块内变增益等于
-    /// 逐样本改包络，那是谐波失真。往「压」的方向立即到位，往「放」的方向
-    /// 走 `GAIN_RISE_PER_BLOCK`，所以输出峰值永远不超过 `cap`。
-    lim: f32,
-    /// `lim` 是否已经按第一块的真实峰值定过初值。
+    /// 增益完全由它按块积分（一格 1/256，硬保护线 30000/32768），外面不再
+    /// 另算一份 —— 以前引擎和流各算一套，两个回路抢同一个目标值，块与块
+    /// 之间就会跳电平。
+    norm: Normalizer,
+    /// 交给 `norm.process` 的暂存（按块原地处理，省一次分配）。
+    stage: Vec<f32>,
+    /// 喂进去之前乘的倍数（1/`seen_ratio`，钳在 1…[`UNDUE_MAX`]）。
     ///
-    /// 没定过的时候不能从 1.0 慢慢放开（第一声会爆），也不能从 0 慢慢爬
-    /// （第一声会轻半秒）—— 第一块直接取算出来的值。
-    lim_started: bool,
+    /// 见 [`UNDUE_MAX`]：把「我们自己压下去的那一份」乘回来。`settle()` 之前是
+    /// 1.0（那一段本来也不出声）。
+    undue: f32,
     /// 接管时把原会话压下去之前的音量（退出时按这个还原）。
     saved_volume: Option<f32>,
     /// 已经抓到过非静音数据（此时才敢把原会话压到 [`ATTEN`]）。
     heard: bool,
-    /// 压下去之前抓到的最大峰值（诊断用）。
+    /// 压下去之前抓到的最大峰值（既是诊断，也是「内容有多响」的实测值）。
     heard_peak: f32,
-    /// 压之前抓到的能量（平方和 + 样本数），用来和压之后的比。
-    heard_sq: f64,
-    heard_n: u64,
-    /// 压之后 [`COMP_WINDOW`] 内抓到的能量（同上）。
-    post_sq: f64,
-    post_n: u64,
+    /// 压下去、等它落地之后抓到的最大峰值。
+    ///
+    /// 两者相除就是「这只进程的捕获点在会话音量哪一侧」：≈[`ATTEN`] 说明在之后
+    /// （抓到的已经是被我们压过的那份），≈1 说明在之前（抓到的就是原声）。
+    ///
+    /// 用**峰值**而不是能量均值：开流那一刻捕获里往往还夹着一段静音（应用刚
+    /// 开始出声、设备刚唤醒），均值会被拉低一大截（实测把 0.02 算成 0.043），
+    /// 峰值不受影响 —— 静音不会把最大值变小。
+    post_peak: f32,
     /// 压完之后量到的「后段能量 / 前段能量」（**只做诊断**，不参与增益）。
     ///
-    /// 按设计应该是 0.02（说明捕获点在会话音量之后）；接近 1 说明在音量之前 ——
-    /// 那种进程上一版会乘 50 倍削成方波，也就是「一开均衡就炸」的那个现场。
-    /// 现在两种都按真实峰值算，这个比值只用来确认现场属于哪一类。
+    /// 按设计应该是 0.02（说明捕获点在会话音量之后）；接近 1 说明在音量之前。
+    /// 现在两种都由 Normalizer 按块峰值自己走增益（不依赖这个比值），它只用来
+    /// 确认现场属于哪一类。
     seen_ratio: f32,
     /// 已经往会话写过 [`ATTEN`] 的时刻（`None` = 还没写）。
     attened_at: Option<Instant>,
@@ -651,8 +713,8 @@ struct Stream {
     atten_retry_at: Option<Instant>,
     /// 还没把原会话压下去。这期间**只输出静音**。
     ///
-    /// 压下去之前抓到的数据是**没被压过**的，压下去之后同一段内容要乘的倍数差
-    /// 50 倍。按真实峰值算不会炸，但控制环会在这两种状态之间跳一次电平 ——
+    /// 压下去之前抓到的数据是**没被压过**的，压下去之后同一段内容要多乘 50 倍。
+    /// 现在不会炸（增益由 Normalizer 积），但投票表会在这两种状态之间重新走一遍 ——
     /// 一开口就是一次忽大忽小。所以压下去之前一个样本都不往外送（也不进 ring）。
     zero_pending: bool,
     /// ring 攒够这么多样本才开始出声（见 `out_started`）。
@@ -678,56 +740,17 @@ struct Stream {
     diag_at: Instant,
     /// 最近一秒真正写进渲染缓冲的峰值（诊断用）。
     ///
-    /// 和 `cap` 一起看：两者应该贴合（差一个块内的瞬态）。要是明显超过
-    /// [`OUT_CEIL`]，说明算好的增益没落到实际输出上 —— 那就还有别的地方在乘。
+    /// 和 `heard_peak` 一起看：接管流输出的是 `heard_peak × 增益`。要是明显对不上，
+    /// 说明 Normalizer 的增益没落到实际输出上 —— 那就还有别的地方在乘。
     out_peak: f32,
 }
 
-/// 这一块该乘多少。
+/// 把「输出峰值占满幅的比例」换算成 [`Normalizer`] 吃的百分比整数。
 ///
-/// `cap` 是这条流允许输出的峰值，`block_peak` 是这一块**捕获信号**的峰值。
-/// 用它反算增益，就不需要事先知道捕获点在会话音量的哪一侧：
-///
-/// * 捕获在音量之后（抓到的已经是 2% 的那个）：`cap / (0.02c)` —— 自动把 50 倍补回来；
-/// * 捕获在音量之前（抓到满幅原声）：`cap / c` —— 自动不补。
-///
-/// 两种进程的输出峰值都正好是 `cap`。以前固定乘 `1 / ATTEN`（50 倍）再乘 AGC 的
-/// 增益，碰上后一种就是「满幅 × 200」：输出端逐样本硬压到 0.98 —— 波形被削成方波，
-/// 谐波失真 17%，音质和音量一起炸。这是那个 bug 的根。
-///
-/// 压（`want < current`）立即到位，因此输出永远不过 `cap`；放走得慢，避免抽吸。
-/// `started == false` 时直接取 `want`（第一块就落在正确电平，不从 1.0 爆也不从 0 爬）。
-fn next_gain(cap: f32, block_peak: f32, current: f32, started: bool) -> f32 {
-    if block_peak <= MIN_BLOCK_PEAK {
-        // 纯静音块：增益不动（别在这里抬高，下一声就是爆音）。
-        return if started { current } else { 0.0 };
-    }
-    let want = (cap.max(0.0) / block_peak).clamp(0.0, MAX_BLOCK_GAIN);
-    if !started || want <= current {
-        want
-    } else {
-        current + (want - current) * GAIN_RISE_PER_BLOCK
-    }
-}
-
-/// 输出端的软拐点限幅（最后一道兜底，正常**永远不参与**）。
-///
-/// 它的作用是把拐点以上的波形压平，也就是**谐波失真** —— 那是「炸」的听感本身，
-/// 不能当限幅手段用。上一版靠它兜输出端，等于每块峰值都被压一次（输入 1.6 压成
-/// 0.99），音质就糊了。现在输出峰值由 [`next_gain`] 按真实样本算准，恒在
-/// [`OUT_CEIL`](0.89) 以下，比这里的拐点 0.916 还低 —— 这个函数只在
-/// 上混 / 驱动自己抬电平时才可能被碰到。
-fn soften(value: f32) -> f32 {
-    /// 拐点取 AGC 的防削顶线：这以下的信号完全不动。
-    const KNEE: f32 = 0.916;
-    let magnitude = value.abs();
-    if magnitude <= KNEE {
-        return value;
-    }
-    let room = 1.0 - KNEE;
-    let over = magnitude - KNEE;
-    let shaped = KNEE + room * (over / (room + over));
-    shaped.copysign(value)
+/// 下限钳到 1：`Normalizer` 用 `threshold * 32768 / 100` 当判定线，给 0 就等于
+/// 「任何非静音块都算太响」，增益会一路踩到最低。
+fn threshold_of(target: f32) -> u32 {
+    (target.clamp(0.0, 1.0) * 100.0).round().clamp(1.0, 100.0) as u32
 }
 
 impl Stream {
@@ -823,6 +846,12 @@ impl Stream {
             }
 
             let frames_per_ms = (rate as u32 / 1000).max(1);
+            // 引擎传下来的「音量变化级别」；非法值退回 PotPlayer 的默认 8。
+            let shift = if (1..=15).contains(&target.shift) {
+                target.shift
+            } else {
+                NORM_SHIFT
+            };
             let mut stream = Self {
                 pid: target.pid,
                 device_id: target.device.clone(),
@@ -835,18 +864,24 @@ impl Stream {
                 pending_target: (PENDING_MS * frames_per_ms).min(max_frames / 2).max(1),
                 ring: VecDeque::new(),
                 ring_cap: (RING_MS * frames_per_ms) as usize * channels,
-                // 目标峰值按引擎给的起；`lim` 等第一块的真实峰值算出来再定
-                // （`lim_started`），既不从 1.0 爆一声，也不从 0 慢慢爬。
-                cap: target.cap.clamp(0.0, OUT_CEIL),
-                lim: 0.0,
-                lim_started: false,
+                // 目标峰值按引擎给的起；增益由 `norm` 从 1.0 开始自己积分。
+                target: target.target.clamp(0.0, 1.0),
+                shift,
+                norm: {
+                    let mut norm = Normalizer::new();
+                    norm.configure(threshold_of(target.target), true, shift);
+                    // 帧长按这条流的采样率算（原版 `config_input` 里的 `frame_size()`）：
+                    // `f=500` 这类参数整体是「毫秒」的，样本数必须现算，否则
+                    // 44.1k / 96k 的流会用错窗口长度，平滑强度跟着变。
+                    norm.configure_frame(rate, NORM_FRAME_MS);
+                    norm
+                },
+                stage: Vec::new(),
+                undue: 1.0,
                 saved_volume: None,
                 heard: false,
                 heard_peak: 0.0,
-                heard_sq: 0.0,
-                heard_n: 0,
-                post_sq: 0.0,
-                post_n: 0,
+                post_peak: 0.0,
                 seen_ratio: 0.0,
                 attened_at: None,
                 atten_tries: 0,
@@ -925,19 +960,26 @@ impl Stream {
                     let peak = slice.iter().fold(0.0f32, |max, value| max.max(value.abs()));
                     self.cap_peak = self.cap_peak.max(peak);
                     if self.zero_pending {
-                        let energy: f64 = slice.iter().map(|v| (*v as f64) * (*v as f64)).sum();
                         if self.attened_at.is_none() {
-                            // 压之前：记下「内容本身的能量」，用来和压之后的比。
+                            // 压之前：记下「内容本身的峰值」，用来和压之后的比。
                             self.heard_peak = self.heard_peak.max(peak);
-                            self.heard_sq += energy;
-                            self.heard_n += samples as u64;
                             if !self.heard {
                                 self.heard = peak > 0.0001;
                             }
                         } else {
-                            // 压之后：再攒满 [`COMP_WINDOW`]，然后量捕获点在哪一侧。
-                            self.post_sq += energy;
-                            self.post_n += samples as u64;
+                            // 压之后：等音量真的落到捕获流里（[`SETTLE`]），再从
+                            // 那之后量 [`MEASURE`] 长的一段，用它的能量和前一段比。
+                            //
+                            // 不等就直接量会把「写下去但还没生效」的那几十毫秒算进去
+                            // —— 那一段还是满幅原声，量出来的比值接近 1（实测 1.10），
+                            // 于是以为「捕获点在音量之前」、不去乘回 50，接管流只能
+                            // 从 1 倍慢爬到一百多倍（听感是开头几秒特别轻）。
+                            let settled = self
+                                .attened_at
+                                .is_some_and(|at| at.elapsed() >= SETTLE);
+                            if settled {
+                                self.post_peak = self.post_peak.max(peak);
+                            }
                             if self.settle() {
                                 self.zero_pending = false;
                                 self.released_at = Some(Instant::now());
@@ -985,35 +1027,56 @@ impl Stream {
                 out.fill(0.0);
             } else {
                 self.out_started = true;
-                // 先量**这一整块**捕获样本的真实峰值，再反算该乘多少（见 `next_gain`）。
-                //
-                // 块内恒定是这套做法的关键：整块乘同一个数，波形只是缩放，一点谐波
-                // 都不添。以前是逐样本「超线就压到线上」—— 等于把所有超线样本削平成
-                // 0.98 的方波，碰上捕获点在音量之前的进程（抓到满幅原声，乘了 200 倍）
-                // 就是「音质和音量一起炸」。那正是这个 bug 的根。
-                let look = (fill as usize * self.channels).min(self.ring.len());
-                let block_peak = self
-                    .ring
-                    .iter()
-                    .take(look)
-                    .fold(0.0f32, |max, value| max.max(value.abs()));
-                self.lim = next_gain(self.cap, block_peak, self.lim, self.lim_started);
-                self.lim_started = true;
-                let gain = self.lim;
-                let mut peak = 0.0f32;
-                for sample in out.iter_mut() {
-                    let raw = match self.ring.pop_front() {
-                        Some(value) => value * gain,
+                // 整块交给响度均衡：它按 2048 帧分块、量真实峰值、把增益一格一格
+                // 走到目标（见 `normalizer` 模块）。块内增益恒定，所以只是缩放，
+                // 不添谐波；撞到 30000/32768 的硬保护线时它在同一段里就把增益
+                // 降下来再重算，不会有一个样本削出去。
+                self.stage.clear();
+                self.stage.reserve(fill as usize * self.channels);
+                for _ in 0..(fill as usize * self.channels) {
+                    self.stage.push(match self.ring.pop_front() {
+                        Some(value) => value,
                         // 欠载就补静音，别把上一轮的样本留着重复播。
                         None => 0.0,
-                    };
-                    // 输出峰值已经压在 `cap`（≤ 0.89）以下，`soften` 只是最后兜底。
-                    let value = soften(raw);
+                    });
+                }
+                // 把「我们自己压下去的那几十倍」乘回来，让响度均衡看到的是节目本身
+                // （见模块文档 / `normalizer` 模块里「两条 Bolume 特有的适配」）。
+                //
+                // **不能等到 `release()` 量出 `undue` 才乘**：放行发生在
+                // `release()` 之前，这时 `undue` 还是 1.0，而信号已经是压到
+                // `ATTEN` 的那一份 —— 响度均衡会把 2% 的幅度当成节目原声，
+                // 算出几十倍增益，第一段直接冲爆（实测 out=18.7，正常 0.91）。
+                // 还没量出来就先按 `1/ATTEN` 补，量准了之后 `release()` 会覆盖它。
+                let undue = self.undue;
+                if undue != 1.0 {
+                    for sample in self.stage.iter_mut() {
+                        *sample *= undue;
+                    }
+                }
+                self.norm.process(&mut self.stage, self.channels);
+                let mut peak = 0.0f32;
+                for (sample, &value) in out.iter_mut().zip(self.stage.iter()) {
                     peak = peak.max(value.abs());
                     *sample = value;
                 }
                 // 诊断：这一段真正写进渲染缓冲的峰值（`Hub::tick` 每秒清一次）。
                 self.out_peak = self.out_peak.max(peak);
+            }
+            // 诊断：把这一小段**原样**写进 `out.pcm`（32 位浮点、交错，
+            // 格式见 `dump_format`）。只在设了 `BOLUME_DUMP` 时打开 ——
+            // 判断「爆音 / 重复音」只能看真实波形，电平表看不出相位和断点。
+            if dump_enabled() {
+                let cell = DUMP.get_or_init(|| Mutex::new(std::fs::File::create("out.pcm").ok()));
+                if let Ok(mut slot) = cell.lock() {
+                    if let Some(file) = slot.as_mut() {
+                        let mut bytes = Vec::with_capacity(out.len() * 4);
+                        for value in out.iter() {
+                            bytes.extend_from_slice(&value.to_le_bytes());
+                        }
+                        let _ = std::io::Write::write_all(file, &bytes);
+                    }
+                }
             }
             if self.render_client.ReleaseBuffer(fill, 0).is_err() {
                 return false;
@@ -1022,32 +1085,27 @@ impl Stream {
         }
     }
 
-    /// 压完之后静音一段，够 [`COMP_WINDOW`] 就放行。
+    /// 压完之后静音一段，够长就放行（见 [`SETTLE`] / [`MEASURE`]）。
     ///
     /// 为什么要等：音量写下去到捕获流里反映出来有几十毫秒延迟，这段里抓到的还是
-    /// 压之前的满幅数据。按真实峰值算增益之后这段不会炸了，但电平会跳一截
-    /// （同一段内容突然要多乘 50 倍），先静音过去比让人听见那次跳好。
+    /// 压之前的满幅数据。这段也不会炸了（增益由 Normalizer 积），但电平会跳一截
+    /// （同一段内容要多乘 50 倍，投票表得重新积），先静音过去比让人听见那次跳好。
     ///
-    /// 顺手把「后段能量 / 前段能量」记进 `seen_ratio`，**只做诊断**：正常应该是
-    /// 0.02 上下（捕获在会话音量之后）、接近 1 是之前。增益不再依赖它 ——
-    /// 流自己量真实峰值就够了，这个比值只留着排查现场。
+    /// 顺手把「压后峰值 / 压前峰值」记进 `seen_ratio`：这个比值决定喂给
+    /// Normalizer 之前要不要乘回我们自己压下去的那一份（见 [`UNDUE_MAX`]），
+    /// 也是排查现场时唯一能看出「捕获点落在音量之前还是之后」的数字。
     fn settle(&mut self) -> bool {
         let Some(written) = self.attened_at else {
             return false;
         };
-        if written.elapsed() < COMP_WINDOW {
+        // 前 [`SETTLE`] 是「写下去还没生效」的死区，后面再攒 [`MEASURE`] 才算数。
+        // 攒不满就继续等，但最多等 [`SETTLE_MAX`]。
+        let waited = written.elapsed();
+        if waited < SETTLE + MEASURE && waited < SETTLE_MAX {
             return false;
         }
-        let heard = if self.heard_n > 0 {
-            (self.heard_sq / self.heard_n as f64).sqrt() as f32
-        } else {
-            0.0
-        };
-        let post = if self.post_n > 0 {
-            (self.post_sq / self.post_n as f64).sqrt() as f32
-        } else {
-            0.0
-        };
+        let heard = self.heard_peak;
+        let post = self.post_peak;
         self.seen_ratio = if heard < 0.0005 || post <= 0.0 {
             0.0
         } else {
@@ -1059,6 +1117,33 @@ impl Stream {
             self.seen_ratio,
             written.elapsed().as_millis()
         ));
+        // 播种：按「实际抓到的峰值 × 乘回来的倍数」算出该从多少倍起步，别让
+        // 响度均衡从 1.0 慢慢爬（见 `normalizer::Normalizer::prime`）。
+        //
+        // 捕获点到哪一侧是靠 `seen_ratio`（压前 / 压后的能量比）判的：0.02 说明
+        // 抓的是压过的那份（乘 50 补回来），1 说明抓到的本来就是原声（不乘）。
+        // 量不出来就退回 1（不乘）：**少乘只是开头轻几秒，多乘就是几十毫秒的削波**，
+        // 两种错的代价不对称，宁可保守。
+        let measured = self.seen_ratio > 1e-3 && self.seen_ratio < 4.0;
+        self.undue = if measured {
+            (1.0 / self.seen_ratio).clamp(1.0, UNDUE_MAX)
+        } else {
+            1.0
+        };
+        // 播种按「这一小段样本乘过倍数之后实际有多大」算，也就是
+        // `post_peak × undue` —— 那是 Normalizer 真正会看到的幅度，所以
+        // `目标 / 它` 就是起步增益，**起步即落在目标上，不会过冲**。
+        //
+        // 不用「压之前那一份」算：那个窗口只有开流到压下去之间的几十毫秒，
+        // 峰值往往还没到齐（实测 1.207 的素材只量到 0.986），算出来的增益偏大
+        // 一截，起步就顶到硬保护线上，然后保护压下去、投票抬上来，来回打。
+        // 而且 `undue` 准不准已经不重要了：接管流只关心「输出占满幅的百分之几」，
+        // 前面乘了多少倍它自己会补掉。
+        let scaled = self.post_peak * self.undue;
+        if self.target > 0.0 && scaled > 1e-4 {
+            self.norm
+                .prime((self.target / scaled).max(PRIME_MIN));
+        }
         true
     }
 
@@ -1158,10 +1243,16 @@ fn restore_stale_volumes(enumerator: &IMMDeviceEnumerator) {
         // 回收很快），或者用户自己已经把这个应用的音量调回去了。当前音量明显不是
         // 我们压的 [`ATTEN`] 就别动它 —— 否则一次崩溃就会在下次启动时把别人正常的
         // 音量改成账上记的旧值。
-        if let Some(now) = session_volume(enumerator, device, pid) {
-            if now > ATTEN * 2.0 {
-                continue;
-            }
+        //
+        // **取不到会话也必须跳过**：以前这里写成 `if let Some(now) = ... { 判 }`，
+        // 取不到就掉进下面的 `restore`，把账上的旧值往一台已经没有这个会话的设备上
+        // 写。进程早就退出了，这个写会落到**别的应用**（pid 复用）或者干脆改掉
+        // 设备默认会话的音量 —— 那是「莫名其妙有个东西音量变了 / 出现回声」的来源。
+        let Some(now) = session_volume(enumerator, device, pid) else {
+            continue;
+        };
+        if now > ATTEN * 2.0 {
+            continue;
         }
         restore_session_volume(enumerator, device, pid, volume);
     }
@@ -1452,88 +1543,106 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activation_Impl {
 mod tests {
     use super::*;
 
-    /// 复刻 `pump` 的块级处理：整块乘同一个增益，再走 `soften`。
-    fn render_block(block_peak: f32, cap: f32, lim: f32, started: bool) -> (f32, f32) {
-        let gain = next_gain(cap, block_peak, lim, started);
-        // 一块正弦（峰值正好是 block_peak），逐样本乘同一个 gain。
-        let mut out_peak = 0.0f32;
-        for index in 0..256 {
-            let sample = (index as f32 / 256.0 * std::f32::consts::TAU).sin() * block_peak;
-            out_peak = out_peak.max(soften(sample * gain).abs());
-        }
-        (out_peak, gain)
-    }
-
-    /// 捕获点在会话音量之后（抓到的是 2% 那一份）：要把 50 倍补回来，
-    /// 但输出必须正好落在 cap 上，不能超。
-    #[test]
-    fn captured_after_the_volume_still_lands_on_the_cap() {
-        for content in [0.02f32, 0.05, 0.1, 0.25, 0.5] {
-            // 引擎给的 cap = 内容峰值 × 增益（AGC 最多 4 倍），再钳到目标以下。
-            let cap = (content * 4.0).min(0.89);
-            let captured = content * ATTEN;
-            let (out, gain) = render_block(captured, cap, 0.0, false);
-            assert!(
-                (out - cap).abs() < 0.002,
-                "内容 {content} 抓成 {captured} 之后输出 {out}（gain {gain}）应在 {cap}"
-            );
+    /// 复刻 `pump` 的做法：把一段样本按渲染块的粒度喂给 Normalizer。
+    ///
+    /// `frames` 是一次写给渲染缓冲的帧数，故意不是 2048 的整数倍 —— 真实的
+    /// `fill` 由水位算出来，什么值都可能。Normalizer 内部自己切块，所以跨调用
+    /// 的块边界必须连续（少接一帧就会在块边界上跳电平）。
+    fn render(norm: &mut Normalizer, signal: &[f32], channels: usize, frames: usize) {
+        for chunk in signal.chunks(frames * channels) {
+            let mut stage = chunk.to_vec();
+            norm.process(&mut stage, channels);
+            // 逐样本别削出去：块内增益恒定，缩放的输出不该碰到 ±1。
+            for value in stage {
+                assert!(value.abs() <= 1.0, "输出越界：{value}");
+            }
         }
     }
 
-    /// 捕获点在会话音量之前（Dopus / 飞书这类进程抓到满幅原声）：
-    /// 以前固定乘 `1 / ATTEN`，输出是 cap 之外再多 50 倍 —— 削成方波就是「炸」。
+    /// 引擎给的是「输出峰值占满幅多少」，Normalizer 吃百分比整数。
     #[test]
-    fn captured_before_the_volume_is_not_boosted_fifty_times() {
-        let cap = 0.89;
-        for content in [0.05, 0.25, 1.0] {
-            let (out, gain) = render_block(content, cap, 0.0, false);
-            assert!(
-                (out - cap).abs() < 0.002,
-                "内容 {content} 原样抓到时输出 {out}（gain {gain}）应落在 {cap}"
-            );
-            assert!(out < 0.916, "输出不能进 soften 的拐点");
+    fn the_target_maps_onto_the_normalizer_percentage() {
+        assert_eq!(threshold_of(0.75), 75);
+        assert_eq!(threshold_of(0.892), 89);
+        // 0 会让判定线变成 0（任何非静音块都算太响），必须钳到 1。
+        assert_eq!(threshold_of(0.0), 1);
+        assert_eq!(threshold_of(1.0), 100);
+        assert_eq!(threshold_of(2.0), 100);
+    }
+
+    /// 轻内容会被抬到目标附近：这是「响度均衡」本身要成立的事。
+    ///
+    /// 内容峰值 0.05 要抬到 0.75 是 15 倍。前 128 块每块一格（1/256），之后
+    /// 步长变 8 格 —— 一块 2048 帧 @48k 是 43ms，所以这里喂 30 秒。
+    #[test]
+    fn quiet_capture_is_lifted_towards_the_target() {
+        let mut norm = Normalizer::new();
+        norm.configure(threshold_of(0.75), true, NORM_SHIFT);
+        let frames = 480; // 一次 10ms：故意不是 2048 的整数倍
+        let mut signal = Vec::new();
+        // 30 秒 = 48000 × 30 帧，每帧两个声道。
+        for index in 0..(48_000 * 30) {
+            let value = (index as f32 * 0.01).sin() * 0.05;
+            signal.push(value);
+            signal.push(value);
         }
+        render(&mut norm, &signal, 2, frames);
+        let peak = 0.05 * norm.gain();
+        assert!(
+            peak > 0.6,
+            "30 秒之后应该抬到目标附近（0.75），实际 {peak}（gain {}）",
+            norm.gain()
+        );
+        assert!(peak <= 0.79, "别越过目标太多：{peak}（gain {}）", norm.gain());
     }
 
-    /// 目标只能是「该有多响」，绝不能超过 `OUT_CEIL`（超过就在 waveform 上削）。
+    /// 满幅内容不能被抬：抬上去就是削顶，听感就是「炸」。
     #[test]
-    fn the_cap_is_kept_below_the_soften_knee() {
-        let (out, _) = render_block(0.3, OUT_CEIL, 0.0, false);
-        assert!(out <= OUT_CEIL + 1e-6);
-        // 一条满幅原声：以前乘 200 倍，输出被削平在 0.98（方波）。
-        let (out, gain) = render_block(1.0, OUT_CEIL, 0.0, false);
-        assert!(gain <= OUT_CEIL + 1e-6, "满幅内容也只能乘到 {OUT_CEIL}：{gain}");
-        assert!(out < 0.9, "满幅内容最多降到 {OUT_CEIL} 附近，不是削平：{out}");
-    }
-
-    /// 放开要一块一块地走（防抽吸），压回去必须立刻到位（防超线）。
-    #[test]
-    fn gain_falls_at_once_and_rises_slowly() {
-        // 从 0.9 的目标掉到 0.3 那一块：立刻压到 0.3/0.5。
-        let low = next_gain(0.3, 0.5, 0.9, true);
-        assert!((low - 0.6).abs() < 1e-6, "压要立即到位：{low}");
-        // 反向：0.5 涨到 0.9 那一块，只能走一部分。
-        let rising = next_gain(0.9, 0.5, 0.6, true);
-        assert!(rising > 0.6 && rising < 1.8, "升要平滑：{rising}");
-        // 连走很多块才会接近目标。
-        let mut gain = rising;
-        for _ in 0..40 {
-            gain = next_gain(0.9, 0.5, gain, true);
+    fn full_scale_capture_is_never_lifted() {
+        let mut norm = Normalizer::new();
+        norm.configure(threshold_of(0.75), true, NORM_SHIFT);
+        let mut signal = Vec::new();
+        for index in 0..48_000 {
+            let value = (index as f32 * 0.02).sin();
+            signal.push(value);
+            signal.push(value);
         }
-        assert!((gain - 1.8).abs() < 0.01, "最终应到位：{gain}");
+        render(&mut norm, &signal, 2, 480);
+        assert!(
+            norm.gain() <= 1.0,
+            "满幅内容只该压低或不动，不能抬：{}",
+            norm.gain()
+        );
     }
 
-    /// 纯静音块不动增益：跟着内容归零的话，下一声就是「从 0 猛爬到满」。
+    /// 播种之后立刻就在目标上：别让用户等十秒才听到正常音量。
     #[test]
-    fn a_silent_block_keeps_the_gain() {
-        assert!((next_gain(0.89, 0.0, 12.5, true) - 12.5).abs() < 1e-6);
-        assert_eq!(next_gain(0.89, 0.0, 12.5, false), 0.0);
+    fn priming_lands_on_the_target_immediately() {
+        let mut norm = Normalizer::new();
+        norm.configure(threshold_of(0.75), true, NORM_SHIFT);
+        // 内容峰值 0.3，要 2.5 倍 —— 引擎/接管流是这么算出来的。
+        norm.prime(0.75 / 0.3);
+        let mut signal = Vec::new();
+        for index in 0..4_800 {
+            let value = (index as f32 * 0.02).sin() * 0.3;
+            signal.push(value);
+            signal.push(value);
+        }
+        render(&mut norm, &signal, 2, 480);
+        let peak = 0.3 * norm.gain();
+        assert!(peak > 0.72 && peak <= 0.79, "播种后应该就在 0.75 附近：{peak}");
     }
 
-    /// 相对增益有上限，别把底噪（-80dB 的嘶声）放大到满幅。
+    /// 纯静音块什么都不做：拿到静音就抬增益的话，下一声就是爆音。
     #[test]
-    fn the_gain_has_a_ceiling() {
-        let gain = next_gain(0.89, 1e-6, 1.0, true);
-        assert!(gain <= MAX_BLOCK_GAIN, "增益被钳在 {MAX_BLOCK_GAIN}：{gain}");
+    fn silence_does_not_move_the_gain() {
+        let mut norm = Normalizer::new();
+        norm.configure(threshold_of(0.75), true, NORM_SHIFT);
+        let before = norm.gain();
+        let signal = vec![0.0f32; 48_000 * 2];
+        render(&mut norm, &signal, 2, 480);
+        assert_eq!(norm.gain(), before);
+        // 静音块连计数器都不动（原实现 `jle` 直接跳到收尾）。
+        assert_eq!(norm.steps(), (0, 0, 0), "静音块不该动任何计数器");
     }
 }

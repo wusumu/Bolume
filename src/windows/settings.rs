@@ -49,6 +49,8 @@ const HOTKEY_SLOTS: usize = 3;
 const PROJECT_URL: &str = "https://github.com/wusumu/Bolume";
 /// 问题反馈（GitHub Issues）。
 const ISSUES_URL: &str = "https://github.com/wusumu/Bolume/issues";
+/// 交流反馈 QQ 群（README 里挂的是同一个号）。
+const QQ_GROUP: &str = "437613795";
 
 /// 屏幕取色的轮询间隔（和 OSD 编辑器保持一致）。
 const COLOR_PICK_TICK: std::time::Duration = std::time::Duration::from_millis(20);
@@ -59,13 +61,32 @@ const COLOR_PICK_TICK: std::time::Duration = std::time::Duration::from_millis(20
 /// 中间隔着几十毫秒。这段时间内的点击视作「只是来收尾改名的」。
 const RENAME_CLICK_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// 关窗前的淡出时长。
+/// 界面淡入淡出共用的一套数值：时长、位移、缓动。
+///
+/// 打开时的第一屏（以及每次换页）是「淡入 + 上浮 [`PAGE_RISE_PX`] 像素」，
+/// 关窗就必须是**同一段反过来播**：「淡出 + 下沉同样多」。两边各自写一份
+/// 时长/曲线，迟早会走岔 —— 之前关窗是 150ms 线性、开窗是 200ms 三次缓出，
+/// 收起来就显得又急又硬。
+const PAGE_FADE_MS: u64 = 200;
+
+/// 淡入时内容从下方多远浮上来（`relative().top()`，只挪画的位置，不参与布局）。
+const PAGE_RISE_PX: f32 = 10.0;
+
+/// 三次缓出：起手有速度、结尾慢慢收住。
+///
+/// gpui 自带的 quint 太前倾 —— 190ms 的动画 85ms 就走完 95%，肉眼基本只剩
+/// 「一下跳过去」。
+fn page_easing(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// 关窗动画的时长（跟淡入同一个数）。
 ///
 /// 点「确定 / 取消」时窗口不能一帧就没了 —— 那样看着像闪退，用户会以为
-/// 程序崩了。150ms 够看清「窗口是在收起来」，又不至于让人等。
-const CLOSE_FADE_MS: u64 = 150;
+/// 程序崩了。
+const CLOSE_FADE_MS: u64 = PAGE_FADE_MS;
 
-/// 实际用的关窗淡出时长。
+/// 实际用的关窗时长。
 ///
 /// 调试用：`BOLUME_CLOSE_MS=1200` 把它放慢，方便逐帧截图核对淡出曲线
 /// （跟 `ui::anim` 的 `BOLUME_ANIM_MS` 一个路数）；平时不设这个变量。
@@ -81,6 +102,8 @@ fn close_fade_ms() -> u64 {
 const SIDEBAR_WIDTH: f32 = 168.0;
 const NAV_HEIGHT: f32 = 32.0;
 const NAV_GAP: f32 = 3.0;
+/// 侧栏滚动条那一槽的宽度（条本身 [`SCROLLBAR_WIDTH`]，居中画在槽里）。
+const NAV_SCROLLBAR_SLOT: f32 = 12.0;
 
 /// 滚动条：滑块 6px 宽，外面留 12px 的槽（不压内容）。
 const SCROLLBAR_WIDTH: f32 = 6.0;
@@ -203,13 +226,16 @@ impl Page {
     fn title(self, lang: Lang) -> &'static str {
         match self {
             Self::General => lang.pick("常规", "General"),
-            Self::Devices => lang.pick("设备", "Devices"),
+            // 「设备」太笼统：这一页管的是播放设备名单（外加显示器亮度），
+            // 左侧导航写「声音设备」一眼就知道点进去是什么。
+            Self::Devices => lang.pick("声音设备", "Audio devices"),
             Self::Appearance => lang.pick("外观", "Appearance"),
             Self::Volume => lang.pick("音量", "Volume"),
             Self::Panel => lang.pick("面板", "Panel"),
             Self::Tray => lang.pick("托盘", "Tray"),
             Self::Shortcuts => lang.pick("快捷键", "Shortcuts"),
-            Self::Triggers => lang.pick("触发", "Triggers"),
+            // 这一页只有滚轮热区，本质是「屏幕某块区域上的触发」。
+            Self::Triggers => lang.pick("区域触发", "Zone triggers"),
             Self::Osd => lang.pick("屏幕提示", "On-screen"),
             Self::Blocklist => lang.pick("黑名单", "Blocklist"),
             Self::Profiles => lang.pick("配置", "Profiles"),
@@ -224,7 +250,7 @@ impl Page {
 /// 别的页一个字都不动。切分照的是设置页的实际归属 ——
 ///
 /// - 「常规」页除了自启 / 管理员 / 语言，还带着「启动时套用」那两张卡（`startup`）；
-/// - 「设备」页的两个页签是设备名单与显示器亮度（`brightness`）；
+/// - 「声音设备」页的两个页签是设备名单与显示器亮度（`brightness`）；
 /// - 外观 / 面板 / 托盘三组本来是同一批卡片拆出来的，这儿的归属照那三组划分；
 /// - 「关于」页没有自己的设置项，清单是空的。
 ///
@@ -372,7 +398,14 @@ fn page_fields(page: Page) -> &'static [&'static str] {
         // 配置页管的是「哪一份配置」，不是某一项设置：没有可恢复的字段，
         // 菜单里那两条「本页」自然是灰的（见 `page_has_fields`）。
         Page::Profiles => &[],
-        Page::About => &[],
+        // 「关于」这页现在也管两件事：自动检查更新（开关 + 立即检查），
+        // 所以它不再是纯展示页 —— 恢复本页会把这一项也恢复掉。
+        Page::About => &[
+            "check_updates",
+            "update_proxy_enabled",
+            "update_proxy_host",
+            "update_proxy_port",
+        ],
     }
 }
 
@@ -380,12 +413,229 @@ fn page_fields(page: Page) -> &'static [&'static str] {
 /// `config_rev` 是配置结构自己的版本，重置后还得是当前这一版。
 const UNTOUCHED_FIELDS: [&str; 3] = ["settings_width", "settings_height", "config_rev"];
 
+/// 关于页里可以手输的更新设置（代理拆成主机、端口两个框）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateField {
+    /// 代理主机（IP 或域名）。
+    ProxyHost,
+    /// 代理端口（只收数字）。
+    ProxyPort,
+}
+
+impl UpdateField {
+    /// 这一格最多放几个字符。
+    fn max_chars(self) -> usize {
+        match self {
+            // 地址允许粘一整条 URL / `host:port` 上来。
+            UpdateField::ProxyHost => 260,
+            // 端口最多 5 位。
+            UpdateField::ProxyPort => 5,
+        }
+    }
+
+    /// 端口那格只收数字，别的键一律吞掉。
+    fn filter(self, text: &str) -> String {
+        match self {
+            UpdateField::ProxyHost => text.chars().filter(|c| !c.is_control()).collect(),
+            UpdateField::ProxyPort => text.chars().filter(char::is_ascii_digit).collect(),
+        }
+    }
+
+    /// 渲染 / 鼠标命中区用的 id 前缀。
+    fn id(self) -> &'static str {
+        match self {
+            UpdateField::ProxyHost => "update-proxy-host",
+            UpdateField::ProxyPort => "update-proxy-port",
+        }
+    }
+}
+
+/// 关于页输入框的编辑状态（单行）：文字 + 光标 + 选区锚点。
+///
+/// 位置都按**字符**数算（不是字节）：渲染是逐字铺格子、每格再切成左右两半当
+/// 鼠标命中区，只有字符下标能和这些格子一一对上。
+///
+/// 单独一套而不是复用 `rename_cursor`：那个只服务于「光标永远在末尾」的改名框，
+/// 这里要能整段选中、Home/End 跳、拖选。
+struct FieldEdit {
+    field: UpdateField,
+    text: String,
+    /// 光标位置（0..=字符数）。
+    caret: usize,
+    /// 选区的另一头；和 `caret` 相等就是没选区。
+    anchor: usize,
+    /// 正按着左键拖：移动时才跟着挪光标。
+    drag: bool,
+    /// 输入法还没提交的那段（字符区间）：下一次按键要把它整个换掉。
+    marked: Option<(usize, usize)>,
+}
+
+impl FieldEdit {
+    fn new(field: UpdateField, text: String) -> Self {
+        let len = text.chars().count();
+        Self {
+            field,
+            text,
+            caret: len,
+            anchor: len,
+            drag: false,
+            marked: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    /// 规范化的选区（前, 后），没选中东西时是 `None`。
+    fn selection(&self) -> Option<(usize, usize)> {
+        let (from, to) = (self.anchor.min(self.caret), self.anchor.max(self.caret));
+        (from != to).then_some((from, to))
+    }
+
+    fn clamp(&mut self) {
+        let len = self.len();
+        self.caret = self.caret.min(len);
+        self.anchor = self.anchor.min(len);
+    }
+
+    fn select_all(&mut self) {
+        self.marked = None;
+        self.anchor = 0;
+        self.caret = self.len();
+    }
+
+    /// 把光标挪到 `to`；`extend` 为假（没按 Shift）时把锚点一起带过去。
+    fn move_to(&mut self, to: usize, extend: bool) {
+        self.marked = None;
+        self.caret = to.min(self.len());
+        if !extend {
+            self.anchor = self.caret;
+        }
+    }
+
+    /// 删掉选区；删了返回 true。
+    fn delete_selection(&mut self) -> bool {
+        self.marked = None;
+        let Some((from, to)) = self.selection() else {
+            return false;
+        };
+        let chars: Vec<char> = self.text.chars().collect();
+        self.text = chars[..from].iter().chain(chars[to..].iter()).collect();
+        self.caret = from;
+        self.anchor = from;
+        true
+    }
+
+    /// 插入一段文字（有选区就先删掉），超长的部分截断。
+    fn insert(&mut self, text: &str) {
+        let text = self.field.filter(text);
+        if text.is_empty() {
+            return;
+        }
+        // 有选区就先删掉，光标落到选区开头。
+        self.delete_selection();
+        let max = self.field.max_chars();
+        let chars: Vec<char> = self.text.chars().collect();
+        let at = self.caret.min(chars.len());
+        let room = max.saturating_sub(chars.len());
+        let inserted: String = text.chars().take(room).collect();
+        if inserted.is_empty() {
+            return;
+        }
+        let mut next: String = chars[..at].iter().collect();
+        next.push_str(&inserted);
+        next.extend(chars[at..].iter());
+        self.text = next;
+        self.caret = at + inserted.chars().count();
+        self.anchor = self.caret;
+    }
+
+    /// 退格：有选区先删选区，否则删光标前一个字。
+    fn backspace(&mut self) {
+        if self.delete_selection() || self.caret == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let at = self.caret - 1;
+        self.text = chars[..at].iter().chain(chars[self.caret..].iter()).collect();
+        self.caret = at;
+        self.anchor = at;
+    }
+
+    /// Delete：有选区先删选区，否则删光标后一个字。
+    fn delete_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let at = self.caret.min(chars.len());
+        if at >= chars.len() {
+            return;
+        }
+        self.text = chars[..at].iter().chain(chars[at + 1..].iter()).collect();
+    }
+
+    /// 输入法那条路：`mark` 为真表示这还是候选串，下一次按键要把它整个换掉。
+    fn ime(&mut self, text: &str, mark: bool) {
+        if let Some((from, to)) = self.marked.take() {
+            let chars: Vec<char> = self.text.chars().collect();
+            let to = to.min(chars.len()).max(from);
+            let mut next: String = chars[..from].iter().collect();
+            next.extend(chars[to..].iter());
+            self.text = next;
+            self.caret = from;
+            self.anchor = from;
+        }
+        let start = self.caret;
+        self.insert(text);
+        if mark {
+            self.marked = Some((start, self.caret));
+        }
+    }
+
+    /// 选中的那段文字（Ctrl+C / Ctrl+X 用）。
+    fn selected_text(&self) -> String {
+        let Some((from, to)) = self.selection() else {
+            return String::new();
+        };
+        self.text.chars().skip(from).take(to - from).collect()
+    }
+}
+
 /// 关窗确认框里按了哪一颗。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CloseAnswer {
     Save,
     Discard,
     Cancel,
+}
+
+/// 「关于」页图标这一次弹跳怎么弹。
+///
+/// 点击和光标移进来都给一次反馈，但手感要不一样：点一下是「按下去再弹回来」，
+/// 挪鼠标进来只是「轻轻顶一下」。两者共用 [`crate::ui::anim::press_bounce`]，
+/// 只是幅度和时长不同。
+#[derive(Clone, Copy)]
+struct LogoPulse {
+    /// 重放计数：写进动画的 `ElementId`，变一下就从头再弹一遍。
+    seq: u32,
+    /// 过冲幅度（`0.16` = 弹到 1.16 倍）。
+    amp: f32,
+    /// 这一遍播多久。
+    ms: u64,
+}
+
+impl LogoPulse {
+    /// 点下去：压 8%、弹 16%，一口气弹完再落回去。
+    fn press() -> (f32, u64) {
+        (0.16, 380)
+    }
+
+    /// 光标移进来：幅度和时长都压到点按的六成，别抢戏。
+    fn hover() -> (f32, u64) {
+        (0.07, 260)
+    }
 }
 
 /// 菜单里的「恢复」那一条：恢复出厂还是恢复更改、只动本页还是整份。
@@ -426,6 +676,16 @@ impl Restore {
 
 pub struct Settings {
     config: Rc<RefCell<ConfigStore>>,
+    /// 帧耗时诊断：`dist/settings_fps.on` 存在时，每 `FPS_REPORT_EVERY` 帧往 trace
+    /// 写一行「最近 N 帧的间隔 / render 耗时」。默认不写（每帧写盘会自己变成卡顿）。
+    fps_at: std::cell::Cell<Option<std::time::Instant>>,
+    fps_spans: std::cell::RefCell<Vec<f32>>,
+    fps_render_us: std::cell::Cell<f64>,
+    /// 这一批里 `page_body` 累积的耗时（ms）与次数：用来算「一帧有多少花在建元素树上」。
+    build_ms: std::cell::Cell<f64>,
+    build_n: std::cell::Cell<u32>,
+    /// 这一批里 render 函数本体（进门到 pages 建完）的累积耗时。
+    render_ms: std::cell::Cell<f64>,
     config_path: SharedString,
     snapshot: Rc<RefCell<Snapshot>>,
     engine: Rc<AudioEngine>,
@@ -469,7 +729,19 @@ pub struct Settings {
     /// 它被拼进内容的动画 id 里，于是每次切换都是一个「全新的元素」，
     /// 淡入从 0 重新开始。不这么写的话，gpui 按 id 记动画状态，
     /// 切回上一页会命中已经播完的那份状态，动画就一次都不会再放。
-    page_anim: u64,
+    ///
+    /// 用 `Cell` 是因为 `bump_page_anim` 只读地拿 `&self`（`page_view` 之类
+    /// 全在 `&self` 上跑），而这里要改。
+    page_anim: std::cell::Cell<u64>,
+    /// 上一次切换是什么时候（`None` = 还没切过）。
+    ///
+    /// 用来判「上一段淡入还在跑吗」：连点时后台还在播上一段 200ms 的淡入，
+    /// 这时候再起一段新的，画面就一直在半透明和刚浮现之间来回 ——
+    /// 看着像「点了没反应，得等一会儿」。所以只要上一段没播完，这次就直接
+    /// 一帧到位（见 `page_view`），停一下再切才重新有动画。
+    page_anim_at: std::cell::Cell<Option<std::time::Instant>>,
+    /// 这一次切换要不要跳过淡入（由 `bump_page_anim` 在连点时置上）。
+    page_fade_skip: std::cell::Cell<bool>,
     /// 正在手动输入哪个数值（字段 + 已输入的字符）。
     editing: Option<(NumberField, String)>,
     /// 字体弹出层：`Some((改哪个字体, x, y))` = 打开着，坐标是点击处的窗口坐标。
@@ -496,6 +768,11 @@ pub struct Settings {
     icon_picker: Option<(String, f32, f32)>,
     /// 设备列表自己的滚动位置。
     picker_scroll: gpui::ScrollHandle,
+    /// 左侧导航的滚动位置。
+    ///
+    /// 窗口压矮（比如笔记本小屏、或者用户自己拽小）时 11 格放不下，
+    /// 不滚动的话下面几格连同「关于」一起被切掉，看着像功能没了。
+    nav_scroll: gpui::ScrollHandle,
     /// 滚动条的拖动状态：页面一根、字体列表一根，共用一个状态（同一时刻只拖一根）。
     scroll_drag: ScrollDragState,
     /// 正在编辑托盘提示的哪一份内容（正常 / 静音），以及文本和光标。
@@ -588,6 +865,15 @@ pub struct Settings {
     window_closed: Option<gpui::Subscription>,
     /// 正在「拖到目标窗口上」拾取应用：记着往哪块名单里放，松手后落名单。
     block_pick: Option<BlockList>,
+    /// 两颗拾取按钮各自的矩形（窗口内逻辑像素）：`(x, y, 宽, 高)`。
+    ///
+    /// 状态卡靠它判「拖回按钮上了没有」。判整个窗口不行 —— 设置窗常被挤在
+    /// 目标窗口前面（拖到全屏浏览器 / 游戏上时就是这样），光标在整个窗口范围内
+    /// 都可能还压在目标上。只有回到按钮这一小块，松手才是「取消」。
+    ///
+    /// **必须按名单分开存**：黑名单和「全屏例外」各有一颗，共用一格会被后布局
+    /// 的那颗覆盖 —— 按黑名单那颗拖，量到的却是例外那颗的矩形（实测过）。
+    block_pick_button: [Rc<std::cell::Cell<Option<(f32, f32, f32, f32)>>>; 2],
     /// 黑名单页「手动输入 exe 名」的草稿（`Some` = 框里有内容）。
     ///
     /// 点别处只是**收起键盘**，草稿留在这儿 —— 只有回车或「添加」才真往名单里写。
@@ -599,6 +885,14 @@ pub struct Settings {
     block_exempt_focus: bool,
     /// 黑名单页的一条临时提示：(文字, 序号)，序号用来让旧定时器失效。
     block_notice: Option<(String, u64)>,
+    /// 关于页的临时提示（「群号已复制」）：(文字, 序号)，序号让旧定时器失效。
+    about_notice: Option<(String, u64)>,
+    /// 关于页里正在手输的那一格（代理地址 / 端口）：草稿 + 光标 + 选区。
+    update_edit: Option<FieldEdit>,
+    /// 那两个输入框的屏幕矩形（每帧由测量画布写回）：判断「这一下点在框里还是
+    /// 点别处」—— 捕获相位比子控件先跑，只能靠事先量好的矩形。
+    update_host_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    update_port_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// 自选底色的取色器（`None` = 没打开）。
     color_wheel: Option<ColorWheel>,
     /// 每项颜色上一次调出来的自选色（点过预设色还能翻回来）。
@@ -610,6 +904,16 @@ pub struct Settings {
     ///
     /// 只是界面状态，不落盘：关掉窗口再打开就该是收着的。
     donate_open: bool,
+    /// 「关于」页顶上那个软件图标：点一下在两种底之间换（红底 / 米底）。
+    ///
+    /// 和捐赠浮层一样只是界面状态，不落盘 —— 默认红底，关掉窗口再开就回来了。
+    about_logo_cream: bool,
+    /// 图标这一次弹跳的幅度 / 时长，以及重放计数。
+    ///
+    /// gpui 的动画只在 `ElementId` 变化时从头播，所以把计数写进 id 里 ——
+    /// 计数一动，id 就变，动画就从第一帧重新弹一遍。点击和光标移进来是
+    /// 两种不同的手感（弹得大 / 弹得轻），所以幅度时长跟着一起记。
+    about_logo_pulse: LogoPulse,
     /// 收款码解码后的图：解一次就留着，浮层重画不用反复解 PNG。
     donate_image: RefCell<Option<Arc<RenderImage>>>,
     /// 标题栏那个三横杠菜单是不是开着（恢复更改 / 恢复出厂设置都在里面）。
@@ -1246,6 +1550,36 @@ fn default_tooltip_lines(_lang: Lang, target: TooltipTarget) -> Vec<String> {
 /// - 从别处（滚动条、窗口边框）拖过来时左键也压着，同样不许改 ——
 ///   以前就是靠「左键压着」判断，才会出现鼠标滑过就把选区带跑的怪现象；
 /// - 松手事件万一来不及收到，下一次移动看到左键已经不压着就自动收尾。
+/// 鼠标按住拖过某个字符命中区：只挪光标那一头，锚点留在按下时那一格。
+fn drag_update_caret(
+    this: &mut Settings,
+    field: UpdateField,
+    to: usize,
+    event: &gpui::MouseMoveEvent,
+    cx: &mut Context<Settings>,
+) {
+    let Some(edit) = this.update_edit.as_mut() else {
+        return;
+    };
+    if edit.field != field {
+        return;
+    }
+    if !matches!(event.pressed_button, Some(gpui::MouseButton::Left)) {
+        edit.drag = false;
+        return;
+    }
+    if !edit.drag {
+        return;
+    }
+    // 命中区互相挨着，先到的那层说了算，别让外层把端点拉回去。
+    cx.stop_propagation();
+    if edit.caret == to.min(edit.len()) {
+        return;
+    }
+    edit.move_to(to, true);
+    cx.notify();
+}
+
 fn drag_caret(
     this: &mut Settings,
     target: TooltipTarget,
@@ -1413,6 +1747,8 @@ enum NumberField {
     BrightnessVerticalHeight,
     /// 音量面板宽度（逻辑像素）。
     FlyoutWidth,
+    /// 页脚图标的边长（逻辑像素）。
+    FooterIconSize,
     /// 音量面板竖向高度（逻辑像素，0 = 自动按内容算）。
     FlyoutVerticalHeight,
     /// 面板里音量条的粗细（逻辑像素）。
@@ -1560,6 +1896,7 @@ impl NumberField {
             Self::BrightnessWidth => config.brightness.width,
             Self::BrightnessVerticalHeight => config.brightness.vertical_height,
             Self::FlyoutWidth => config.flyout_width,
+            Self::FooterIconSize => config.footer.icon_size,
             Self::FlyoutVerticalHeight => config.vertical_height,
             Self::PanelBarThickness => config.panel_bar_thickness,
             Self::PanelBarRound => config.panel_bar_round,
@@ -1668,6 +2005,7 @@ impl NumberField {
                 crate::config::VERTICAL_HEIGHT_RANGE
             }
             Self::FlyoutWidth => crate::config::FLYOUT_WIDTH_RANGE,
+            Self::FooterIconSize => crate::config::FOOTER_ICON_SIZE_RANGE,
             Self::PanelBarThickness => crate::config::PANEL_BAR_THICKNESS_RANGE,
             Self::PanelBarRound => (0, 100),
             Self::OsdWidth => (160, 900),
@@ -1772,6 +2110,13 @@ impl NumberField {
             Self::BrightnessWidth => config.brightness.width = value,
             Self::BrightnessVerticalHeight => config.brightness.vertical_height = value,
             Self::FlyoutWidth => config.flyout_width = value,
+            Self::FooterIconSize => {
+                config.footer.icon_size =
+                    value.clamp(
+                        crate::config::FOOTER_ICON_SIZE_RANGE.0,
+                        crate::config::FOOTER_ICON_SIZE_RANGE.1,
+                    );
+            }
             Self::FlyoutVerticalHeight => config.vertical_height = value,
             Self::PanelBarThickness => config.panel_bar_thickness = value,
             Self::PanelBarRound => config.panel_bar_round = value,
@@ -1887,6 +2232,7 @@ impl NumberField {
                 }
             }
             Self::FlyoutWidth => format!("{value} px"),
+            Self::FooterIconSize => format!("{value} px"),
             // 0 在这一对字段里是「跟谁一样高」，写清楚比显示 0 px 好懂。
             Self::BrightnessVerticalHeight => {
                 if value == 0 {
@@ -2547,6 +2893,12 @@ impl Settings {
         let (zone_aspect, zone_screens) = zone_screen_info();
         Self {
             config,
+            fps_at: std::cell::Cell::new(None),
+            fps_spans: std::cell::RefCell::new(Vec::new()),
+            fps_render_us: std::cell::Cell::new(0.0),
+            build_ms: std::cell::Cell::new(0.0),
+            build_n: std::cell::Cell::new(0),
+            render_ms: std::cell::Cell::new(0.0),
             config_path: config_path.into(),
             snapshot,
             engine,
@@ -2561,7 +2913,9 @@ impl Settings {
             shortcut_tab: 0,
             device_tab: 0,
             volume_tab: 0,
-            page_anim: 0,
+            page_anim: std::cell::Cell::new(0),
+            page_anim_at: std::cell::Cell::new(None),
+            page_fade_skip: std::cell::Cell::new(false),
             editing: None,
             font_menu: None,
             font_scroll: gpui::ScrollHandle::new(),
@@ -2571,6 +2925,7 @@ impl Settings {
             picker: None,
             icon_picker: None,
             picker_scroll: gpui::ScrollHandle::new(),
+            nav_scroll: gpui::ScrollHandle::new(),
             scroll_drag: ScrollDragState::new(),
             tooltip_edit: None,
             footer_preview: crate::ui::footer_preview::FooterPreviewState::default(),
@@ -2599,14 +2954,25 @@ impl Settings {
             titlebar_armed: false,
             window_closed: None,
             block_pick: None,
+            block_pick_button: [Rc::new(std::cell::Cell::new(None)), Rc::new(std::cell::Cell::new(None))],
             block_name_edit: None,
             block_name_focus: false,
             block_exempt_edit: None,
             block_exempt_focus: false,
             block_notice: None,
+            about_notice: None,
+            update_edit: None,
+            update_host_bounds: Rc::new(Cell::new(None)),
+            update_port_bounds: Rc::new(Cell::new(None)),
             color_wheel: None,
             color_memory: std::collections::HashMap::new(),
             donate_open: false,
+            about_logo_cream: false,
+            about_logo_pulse: LogoPulse {
+                seq: 0,
+                amp: LogoPulse::press().0,
+                ms: LogoPulse::press().1,
+            },
             donate_image: RefCell::new(None),
             restore_menu_open: false,
             confirm_close: false,
@@ -2640,6 +3006,41 @@ impl Settings {
     }
 
     /// 记住窗口尺寸：拖动停下 0.6 秒后写进配置，拖的过程中不落盘。
+    /// 攒够一批帧间隔就写一行 trace。
+    ///
+    /// 每帧写盘本身就会把帧率压下去（`trace()` 是入队 + 独立线程，但格式化字符串
+    /// 和分配还是在渲染线程上），所以只报聚合值、且只在探针开着时。
+    fn flush_fps(&self) {
+        /// 一批多少帧报一次。切页是离散的，攒不满 40 帧就永远不报，所以取小。
+        const BATCH: usize = 8;
+        let mut spans = self.fps_spans.borrow_mut();
+        if spans.len() < BATCH {
+            return;
+        }
+        let mut sorted: Vec<f32> = spans.clone();
+        spans.clear();
+        drop(spans);
+        sorted.sort_by(f32::total_cmp);
+        let sum: f32 = sorted.iter().sum();
+        let mean = sum / sorted.len() as f32;
+        let median = sorted[sorted.len() / 2];
+        let worst = *sorted.last().unwrap_or(&0.0);
+        let fps = if mean > 0.0 { 1000.0 / mean } else { 0.0 };
+        let render_total = self.render_ms.replace(0.0);
+        let render_avg = render_total / sorted.len() as f64;
+        let build_ms = self.build_ms.replace(0.0);
+        let build_n = self.build_n.replace(0);
+        let build_avg = if build_n > 0 {
+            build_ms / build_n as f64
+        } else {
+            0.0
+        };
+        crate::platform::hotkey::trace(&format!(
+            "settings fps: {fps:.1} fps  mean={mean:.1}ms  median={median:.1}ms  worst={worst:.1}ms  render={render_avg:.2}ms  build={build_avg:.2}ms  n={}",
+            sorted.len()
+        ));
+    }
+
     fn remember_size(&self, window: &Window, cx: &mut Context<Self>) {
         // `viewport_size()` 就是客户区（内容区）尺寸，和创建时传给
         // `WindowOptions::window_bounds` 的是同一个量，这里不能再扣边框：
@@ -3998,6 +4399,10 @@ impl Settings {
             // 音量面板宽度变了：整块重排，亮度窗如果跟着它也得挪一下。
             crate::gui::refresh_flyout_size(cx);
         }
+        if field == NumberField::FooterIconSize {
+            // 页脚高度不变（按钮自己撑到放得下），只需要重画那一排。
+            crate::gui::refresh_flyout_footer(cx);
+        }
         if matches!(
             field,
             NumberField::PanelFontSize
@@ -4720,35 +5125,75 @@ impl Settings {
 
     /// 变量按钮：点一下插到光标处。
     ///
+    /// 按钮上写的是**这一格会显示什么**（「网络名」「蓝牙设备」），点下去插进去的
+    /// 才是 `{wifi_ssid}` / `{bluetooth}` 这种变量名。以前把裸变量摆在按钮上，
+    /// 没人分得清 `{bluetooth}` 和 `{bt_devices}` 有什么区别，很容易把两个
+    /// 内容一样的变量堆进同一行 —— 整条提示只有 127 个单元，堆重复内容会
+    /// 把真正的设备名挤成半截。
+    ///
     /// 头三个不是变量，是**对齐标记**：插到某一行里（写哪一行算哪一行），
     /// 那一行就按标记对齐，托盘的全局对齐方式对其它行照旧。标记本身不上屏。
     fn tooltip_chips(&self, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
-        let tokens = [
-            "{left}",
-            "{center}",
-            "{right}",
-            "{detail}",
-            "{volume}",
-            "{percent}",
-            "{db}",
-            "{muted}",
-            "{device}",
-            "{device_desc}",
-            "{state}",
-            "{apps}",
-            "{app_count}",
-            "{mode}",
-            "{cap}",
-            "{time}",
-            "{name}",
+        struct Chip {
+            zh: &'static str,
+            en: &'static str,
+            token: &'static str,
+            /// 对齐标记：换底色，一眼看出它不是内容。
+            align: bool,
+        }
+        const fn chip(zh: &'static str, en: &'static str, token: &'static str) -> Chip {
+            Chip {
+                zh,
+                en,
+                token,
+                align: false,
+            }
+        }
+        const fn align_chip(zh: &'static str, en: &'static str, token: &'static str) -> Chip {
+            Chip {
+                zh,
+                en,
+                token,
+                align: true,
+            }
+        }
+        const CHIPS: &[Chip] = &[
+            // 对齐标记（不是内容，只决定所在那一行怎么排）
+            align_chip("左对齐", "Left", "{left}"),
+            align_chip("居中", "Center", "{center}"),
+            align_chip("右对齐", "Right", "{right}"),
+            // 音量
+            chip("读数", "Reading", "{detail}"),
+            chip("音量", "Volume", "{volume}"),
+            chip("百分比", "Percent", "{percent}"),
+            chip("分贝", "dB", "{db}"),
+            chip("静音标记", "Muted", "{muted}"),
+            chip("刻度模式", "Scale", "{mode}"),
+            chip("音量上限", "Cap", "{cap}"),
+            // 设备
+            chip("播放设备", "Device", "{device}"),
+            chip("设备全名", "Device (full)", "{device_desc}"),
+            chip("静音状态", "State", "{state}"),
+            // 应用
+            chip("发声应用", "Playing apps", "{apps}"),
+            chip("应用数量", "App count", "{app_count}"),
+            // 其它
+            chip("时间", "Time", "{time}"),
+            chip("名称", "Name", "{name}"),
+            // WiFi / 蓝牙：摘要类变量「连上才有内容」，没连时整行会消失。
+            chip("WiFi", "Wi-Fi", "{wifi}"),
+            chip("WiFi 状态", "Wi-Fi state", "{wifi_state}"),
+            chip("网络名", "Network", "{wifi_ssid}"),
+            chip("信号", "Signal", "{wifi_signal}"),
+            chip("IP 地址", "IP", "{wifi_ip}"),
+            chip("蓝牙设备", "Bluetooth", "{bluetooth}"),
+            chip("蓝牙状态", "Bluetooth state", "{bluetooth_state}"),
+            chip("设备数量", "Device count", "{bt_count}"),
         ];
-        let chips: Vec<AnyElement> = tokens
+        let chips: Vec<AnyElement> = CHIPS
             .iter()
-            .enumerate()
-            .map(|(index, token)| {
-                let token = *token;
-                // 前三个是对齐标记：换个底色，一眼能看出它们不是内容。
-                let is_align = index < 3;
+            .map(|chip| {
+                let token = chip.token;
                 div()
                     .id(SharedString::from(format!(
                         "tooltip-chip-{}",
@@ -4757,14 +5202,14 @@ impl Settings {
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(px(theme::RADIUS_SMALL))
-                    .bg(if is_align {
+                    .bg(if chip.align {
                         theme::accent_glow()
                     } else {
                         theme::track()
                     })
                     .cursor_pointer()
                     .text_size(theme::fs(10.))
-                    .text_color(if is_align {
+                    .text_color(if chip.align {
                         theme::accent()
                     } else {
                         theme::text_secondary()
@@ -4778,7 +5223,7 @@ impl Settings {
                             this.insert_tooltip_text(token, window, cx);
                         }),
                     )
-                    .child(token)
+                    .child(lang.pick(chip.zh, chip.en))
                     .into_any_element()
             })
             .collect();
@@ -4795,8 +5240,8 @@ impl Settings {
                     .text_size(theme::fs(9.5))
                     .text_color(theme::text_tertiary())
                     .child(lang.pick(
-                        "点一下插到光标处；{} 之外的字原样保留。{left} {center} {right} 写在哪一行，哪一行就单独按它对齐",
-                        "Click to insert at the caret; text outside {} is kept. {left} {center} {right} align just the line they sit on",
+                        "按钮上写的是它会显示的内容，点一下插到光标处（插进去的是变量名，下面的预览会显示实际效果）。左对齐 / 居中 / 右对齐只作用于它所在的那一行",
+                        "Buttons say what they show; click to insert at the caret (the variable is inserted, the preview below shows the result). Left / Center / Right align only the line they sit on",
                     )),
             )
             .into_any_element()
@@ -4812,6 +5257,7 @@ impl Settings {
         config: &Config,
         snapshot: &Snapshot,
         lang: Lang,
+        link: Option<&crate::platform::radio::LinkInfo>,
     ) -> String {
         let editing = matches!(&self.tooltip_edit, Some(editor) if editor.target == target);
         let lines = match (&self.tooltip_edit, editing) {
@@ -4822,7 +5268,7 @@ impl Settings {
             },
         };
         let device = preview_device(snapshot, lang);
-        let mut facts = crate::gui::tooltip_facts(snapshot, config, &device);
+        let mut facts = crate::gui::tooltip_facts(snapshot, config, &device, link);
         let mut preview = config.tooltip.clone();
         preview.enabled = true;
         match target {
@@ -4949,7 +5395,14 @@ impl Settings {
         };
         // 模板编辑这一套（对齐 / 变量条 / 编辑框 / 预览）收进一张内嵌卡片，
         // 和「启动套用」那边开关展开的子项保持同一套版式。
-        let preview = self.tooltip_preview_text(TooltipTarget::Normal, config, snapshot, lang);
+        let link = crate::gui::link_info_now(cx);
+        let preview = self.tooltip_preview_text(
+            TooltipTarget::Normal,
+            config,
+            snapshot,
+            lang,
+            link.as_ref(),
+        );
         rows.push(self.sub_group(vec![
             align_row,
             self.tooltip_chips(lang, cx),
@@ -4984,14 +5437,16 @@ impl Settings {
         };
         rows.push(muted_toggle);
         if config.tooltip.muted_enabled {
-            let preview = self.tooltip_preview_text(TooltipTarget::Muted, config, snapshot, lang);
+            let preview =
+                self.tooltip_preview_text(TooltipTarget::Muted, config, snapshot, lang, link.as_ref());
             rows.push(self.sub_group(vec![
                 self.tooltip_editor(TooltipTarget::Muted, config, lang, cx),
                 self.tooltip_preview(preview, lang),
             ]));
         }
 
-        // 变量表：一行小字，说明每个变量是什么意思。
+        // 一句补充：摘要类变量没内容时整行消失（不是留个空行），
+        // 这是「为什么我把蓝牙拖进去却没看到」的答案。
         rows.push(
             div()
                 .px(px(9.))
@@ -4999,8 +5454,8 @@ impl Settings {
                 .text_size(theme::fs(9.5))
                 .text_color(theme::text_tertiary())
                 .child(lang.pick(
-                    "{detail} 读数（对数模式带百分比） · {volume} 读数 · {percent} 百分比 · {db} 分贝 · {muted} 静音标记 · {device} 当前播放设备 · {device_desc} 设备全名 · {state} 静音/正常 · {apps} 正在发声的应用 · {app_count} 应用数 · {mode} 刻度模式 · {cap} 音量上限 · {time} 时间 · {name} Bolume 音量 · {left}/{center}/{right} 只对齐所在那一行",
-                    "{detail} reading (dB with percent) · {volume} reading · {percent} percent · {db} dB · {muted} muted marker · {device} current device · {device_desc} full device name · {state} muted/normal · {apps} playing apps · {app_count} app count · {mode} scale · {cap} volume cap · {time} clock · {name} Bolume Volume · {left}/{center}/{right} align just their own line",
+                    "WiFi / 蓝牙那几颗只在真连上时才有内容 —— 没连的时候那一行整行不出现，不会留个空行。想同时显示名字和状态，把它们放在同一行、中间用空格隔开。",
+                    "Wi-Fi / Bluetooth entries only have text while something is connected — an empty line is dropped instead of leaving a gap. To show name and state together, put them on one line, separated by a space.",
                 ))
                 .into_any_element(),
         );
@@ -5719,7 +6174,7 @@ impl Settings {
                         // 换页签等于换一整页内容：滚动位置跟着回到顶部，
                         // 否则新内容一上来就停在半截。
                         this.scrolls[page.index()].set_offset(gpui::point(px(0.), px(0.)));
-                        this.page_anim = this.page_anim.wrapping_add(1);
+                        this.bump_page_anim();
                         refresh_ui(window, cx);
                     }))
                     .child(lang.pick(zh, en)),
@@ -5884,7 +6339,107 @@ fn sync_blocklist(store: &ConfigStore) {
     crate::platform::hotkey::apply_config(&config);
 }
 
+/// 空闲多久之后切页才重新播淡入。
+///
+/// 上一段淡入本身是 `PAGE_FADE_MS`，再加一点余量：真正连点（人手 150~300ms
+/// 一下）时上一段还在跑或者刚收尾，这时候不该再起一段新的 —— 否则画面就一直
+/// 在「半透明 → 刚浮现」里打转，看着像卡住。超过这个间隔才算是「停了一下，
+/// 现在想看新的一页」，那时候动画才有意义。
+fn page_fade_rearm_ms() -> u64 {
+    PAGE_FADE_MS + 120
+}
+
+/// 这一次换页要不要跳过淡入：上一段淡入还没收尾（间隔小于
+/// [`page_fade_rearm_ms`]）就跳。
+///
+/// 抽成纯函数是为了能测 —— 时间相关的行为最容易在改别处时悄悄坏掉。
+fn page_fade_should_skip(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_some_and(|last| {
+        // `saturating_duration_since`：万一拿到的时刻比现在还晚（理论上不会），
+        // 别算出负数，当成「刚点完」处理。
+        now.saturating_duration_since(last).as_millis() < u128::from(page_fade_rearm_ms())
+    })
+}
+
 impl Settings {
+    /// 换页 / 换页签都走这里：序号 +1，并记下时间、判这次要不要跳过淡入。
+    ///
+    /// 连点时**直接一帧到位**：内容瞬间就是满的，用户看到的每一击都有回应；
+    /// 停手之后再点，动画照旧。
+    fn bump_page_anim(&self) {
+        self.page_anim.set(self.page_anim.get().wrapping_add(1));
+        let now = std::time::Instant::now();
+        self.page_fade_skip
+            .set(page_fade_should_skip(self.page_anim_at.get(), now));
+        self.page_anim_at.set(Some(now));
+    }
+
+    /// 切到某一页：侧栏的格子、左下角那块版本号都走这里。
+    ///
+    /// 有些页进来要顺手做点事（重读亮度、重扫配置档），集中在一处收口，
+    /// 免得两条入口行为不一样。
+    /// 直接落到「关于」页（托盘右键那一项走这条）。
+    ///
+    /// 设置窗已经开着时也一样：`open_page` 内部会做滚动对齐，切过去不会停在原页。
+    pub fn go_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_page(Page::About, window, cx);
+    }
+
+    fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == page {
+            return;
+        }
+        self.page = page;
+        self.bump_page_anim();
+        // 显示器那一签先把亮度重读一遍：别把开机时的那次失败一直挂在页面上。
+        if page == Page::Devices && self.device_tab == 1 {
+            let at = std::time::Instant::now();
+            crate::gui::refresh_displays(cx);
+            if fps_probe_enabled() {
+                crate::platform::hotkey::trace(&format!(
+                    "page {:?}: refresh_displays {:.1}ms",
+                    page,
+                    at.elapsed().as_secs_f32() * 1000.0
+                ));
+            }
+        }
+        // 配置页：进来重扫一次 `Configs/`（外面拖进来 / 删掉的文件也能看到），
+        // 顺手把上一次没输完的名字、待确认的删除都收掉。
+        if page == Page::Profiles {
+            let at = std::time::Instant::now();
+            self.reload_profiles();
+            if fps_probe_enabled() {
+                crate::platform::hotkey::trace(&format!(
+                    "page {:?}: reload_profiles {:.1}ms",
+                    page,
+                    at.elapsed().as_secs_f32() * 1000.0
+                ));
+            }
+            self.profile_rename = None;
+            self.profile_new = None;
+            self.profile_pending_delete = None;
+            self.profile_swap = None;
+            self.profile_copy = None;
+        }
+        // 别的页也有「设为主配置」「删除」的确认框开着走过场的情况：换页就收掉。
+        if page != Page::Profiles {
+            self.profile_swap = None;
+            self.profile_pending_delete = None;
+            self.profile_copy = None;
+        }
+        // 窗口矮、侧栏滚过一半时，换到的这格可能正好在视野外 —— 滚回来，
+        // 否则切完页看不出自己现在在哪一项。
+        if let Some(index) = Page::ALL
+            .iter()
+            .copied()
+            .filter(|page| *page != Page::About)
+            .position(|item| item == page)
+        {
+            self.nav_scroll.scroll_to_item(index);
+        }
+        refresh_ui(window, cx);
+    }
+
     /// 左栏一格：图标 + 名称，选中的那格底色亮起来。
     fn nav_button(&self, page: Page, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
         let active = self.page == page;
@@ -5904,32 +6459,7 @@ impl Settings {
                 style.hover(|style| style.bg(theme::surface_hover()))
             })
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                if this.page == page {
-                    return;
-                }
-                this.page = page;
-                this.page_anim = this.page_anim.wrapping_add(1);
-                // 显示器那一签先把亮度重读一遍：别把开机时的那次失败一直挂在页面上。
-                if page == Page::Devices && this.device_tab == 1 {
-                    crate::gui::refresh_displays(cx);
-                }
-                // 配置页：进来重扫一次 `Configs/`（外面拖进来 / 删掉的文件也能看到），
-                // 顺手把上一次没输完的名字、待确认的删除都收掉。
-                if page == Page::Profiles {
-                    this.reload_profiles();
-                    this.profile_rename = None;
-                    this.profile_new = None;
-                    this.profile_pending_delete = None;
-                    this.profile_swap = None;
-                    this.profile_copy = None;
-                }
-                // 别的页也有「设为主配置」「删除」的确认框开着走过场的情况：换页就收掉。
-                if page != Page::Profiles {
-                    this.profile_swap = None;
-                    this.profile_pending_delete = None;
-                    this.profile_copy = None;
-                }
-                refresh_ui(window, cx);
+                this.open_page(page, window, cx);
             }))
             .child(icon(
                 page.icon(),
@@ -5954,10 +6484,27 @@ impl Settings {
             .into_any_element()
     }
 
-    /// 左侧导航栏：上面是分页，底部是程序名与版本。
+    /// 左侧导航栏：上面是分页，左下角那两行（程序名 + 版本）本身就是「关于」的入口。
+    ///
+    /// 「关于」是看一眼就走的信息页，不跟日常要点的分页抢同一列；而版本号本来就长在
+    /// 那个角上 —— 同一件事占两个位置没意义，干脆合成一块：报版本，也点得进去。
+    ///
+    /// 上面那串要能滚：窗口压矮时 11 格放不下，不滚的话底下几格连同版本块一起被切掉，
+    /// 用户看到的是「选项少了」。滚起来还不够 —— 得让人**看**得出下面还有：
+    /// 右缘浮一根细滚动条，内容装得下时它自己就不画（`Scrollbar::metrics` 的判据）。
     fn sidebar(&self, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
-        let mut nav = div().flex().flex_col().gap(px(NAV_GAP)).w_full();
-        for page in Page::ALL {
+        let mut nav = div()
+            .id("settings-nav")
+            .flex()
+            .flex_col()
+            .gap(px(NAV_GAP))
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.nav_scroll)
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()));
+        for page in Page::ALL.iter().copied().filter(|page| *page != Page::About) {
             nav = nav.child(self.nav_button(page, lang, cx));
         }
 
@@ -5972,28 +6519,164 @@ impl Settings {
             .border_color(theme::border())
             .bg(theme::surface_sunken())
             .p(px(8.))
-            .child(nav)
-            .child(div().flex_1())
+            // 导航区单独包一层：滚动条绝对定位浮在它右缘，不占 168px 里的宽度
+            // （侧栏本来就窄，再让 6px 给滚动条，标题就得截断了）。
             .child(
                 div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(nav)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right(px(-4.))
+                            .w(px(NAV_SCROLLBAR_SLOT))
+                            .child(self.scrollbar_column(&self.nav_scroll, 4, true)),
+                    ),
+            )
+            .child(self.about_footer(lang, cx))
+            .into_any_element()
+    }
+
+    /// 左下角的「关于」入口 —— 顺带报版本号。
+    ///
+    /// 以前是一行「Bolume 0.98 …… 关于」的纯文字：既不像按钮，也没说清点进去干什么，
+    /// 版本号还占了主位。现在反过来：
+    ///
+    /// - 左边一个 ⓘ 徽章（圆形感叹号，信息页的通用符号），一眼知道这是「关于」；
+    /// - 中间两行：上行写「关于」（主体，字号最大），下行才是 `Bolume 0.98`；
+    /// - 右边一个 `›`：右箭头是「点进去」的符号，比 hover 变色更早说明问题；
+    /// - 整块有描边，hover 提亮底 + 描边，选中时和导航格一样用强调色。
+    ///
+    /// 侧栏底色是 `surface_sunken`，光靠 hover 是看不出可点的，所以描边不能省。
+    fn about_footer(&self, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.page == Page::About;
+        // 后台查到新版本没有（自动检测只点红点、不弹卡，见 `gui::finish_check_updates`）。
+        //
+        // 红点跟着「自动检查更新」那个开关走：用户可以一键关掉提醒。手动点「检测」
+        // 查到的版本已经用卡片当面说过了，关着开关时不必再挂个点。
+        let has_update = self.config.borrow().get().check_updates
+            && matches!(
+                crate::update::state(),
+                crate::update::CheckState::Available(_)
+            );
+        div()
+            .id("settings-about-footer")
+            .w_full()
+            .flex_none()
+            .mt(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(7.))
+            .py(px(6.))
+            .rounded(px(theme::RADIUS_ROW))
+            .border_1()
+            .border_color(if active {
+                theme::accent()
+            } else {
+                theme::border()
+            })
+            .cursor_pointer()
+            .when(active, |style| style.bg(theme::accent_soft()))
+            .when(!active, |style| {
+                style.hover(|style| {
+                    style
+                        .bg(theme::surface_hover())
+                        .border_color(theme::border_strong())
+                })
+            })
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_page(Page::About, window, cx);
+                }),
+            )
+            // ⓘ：信息页的通用符号。选中时实心强调色，平时是低调的灰底。
+            //
+            // 右上角那个红点是「后台查到新版本了」的唯一提示：自动检测不弹卡（见
+            // `gui::finish_check_updates`），进设置一眼就能看见这里亮着。查到之后
+            // 不进「关于」也没关系，红点会一直挂着，直到更新装完或下一轮查不到。
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex_none()
+                            .rounded(px(theme::RADIUS_SMALL))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(if active {
+                                theme::accent()
+                            } else {
+                                theme::muted_fill()
+                            })
+                            .child(icon(
+                                "info",
+                                12.,
+                                if active {
+                                    theme::surface()
+                                } else {
+                                    theme::text_secondary()
+                                },
+                            )),
+                    )
+                    .when(has_update, |style| {
+                        style.child(
+                            div()
+                                .absolute()
+                                .top(px(-2.))
+                                .right(px(-2.))
+                                .size(px(7.))
+                                .rounded(px(3.5))
+                                .bg(theme::danger())
+                                .border_1()
+                                .border_color(theme::surface_sunken()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(1.))
-                    .px(px(8.))
-                    .py(px(4.))
                     .child(
                         div()
-                            .text_size(theme::fs(11.))
-                            .text_color(theme::text_secondary())
-                            .child(format!("Bolume {}", crate::version())),
+                            .truncate()
+                            .text_size(theme::fs(12.))
+                            .text_color(if active {
+                                theme::accent()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .child(lang.pick("关于", "About")),
                     )
                     .child(
                         div()
+                            .truncate()
                             .text_size(theme::fs(10.))
                             .text_color(theme::text_tertiary())
-                            .child(lang.pick("音量合成器", "Volume mixer")),
+                            .child(format!("Bolume {}", crate::version())),
                     ),
             )
+            // 右箭头：菜单 / 导航里「还能往里走」的写法，比 hover 更早表态。
+            .child(icon(
+                "chevron-right",
+                10.,
+                if active {
+                    theme::accent()
+                } else {
+                    theme::text_tertiary()
+                },
+            ))
             .into_any_element()
     }
 
@@ -7794,7 +8477,161 @@ impl Settings {
         false
     }
 
-    /// 当前正在就地编辑的那段文字（字体搜索 → 设备改名 → 子菜单改名 → OSD 文字 → 黑名单输入）。
+    /// 关于页那两格的按键：按标准单行输入框那一套来。
+    ///
+    /// 文字本身走键盘的 `key_char`（ASCII）和 `EntityInputHandler`（输入法），这里
+    /// 管控制键 —— 两边都写会把同一个字插两遍。
+    fn handle_update_field_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.update_edit.is_none() {
+            return false;
+        }
+        // 代理被关掉的瞬间可能还留着草稿：这时候一格都不该吃键。
+        if !self.config.borrow().get().update_proxy_enabled {
+            self.update_edit = None;
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        // 输入法正在拼字：回车 / Esc / 退格都该先交给输入法。
+        if self.text_marked.is_some() {
+            return false;
+        }
+        if key == "enter" {
+            cx.stop_propagation();
+            self.commit_update_field(window, cx);
+            return true;
+        }
+        if key == "escape" {
+            cx.stop_propagation();
+            self.update_edit = None;
+            self.text_marked = None;
+            cx.notify();
+            return true;
+        }
+        if key == "tab" {
+            cx.stop_propagation();
+            let current = self.update_edit.as_ref().map(|edit| edit.field);
+            // 先把这一格收下（和回车一样），再跳到另一格。
+            self.commit_update_field(window, cx);
+            let target = match (current, event.keystroke.modifiers.shift) {
+                (Some(UpdateField::ProxyHost), false) => UpdateField::ProxyPort,
+                (Some(UpdateField::ProxyPort), true) => UpdateField::ProxyHost,
+                (Some(UpdateField::ProxyHost), true) => UpdateField::ProxyHost,
+                (Some(UpdateField::ProxyPort), false) => UpdateField::ProxyPort,
+                (None, _) => UpdateField::ProxyHost,
+            };
+            self.begin_update_edit(target, None, false);
+            // 跳到一格新地方，整段选上：接着打字就是替换。
+            if let Some(edit) = self.update_edit.as_mut() {
+                edit.select_all();
+            }
+            self.focus.focus(window, cx);
+            cx.notify();
+            return true;
+        }
+
+        let extend = event.keystroke.modifiers.shift;
+        let control = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let Some(edit) = self.update_edit.as_mut() else {
+            return false;
+        };
+        let len = edit.len();
+
+        if control {
+            match key {
+                "a" => edit.select_all(),
+                "c" | "x" => {
+                    let selected = edit.selected_text();
+                    if !selected.is_empty() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected));
+                        if key == "x" {
+                            edit.delete_selection();
+                        }
+                    }
+                }
+                "v" => {
+                    let text = cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text().map(|text| text.to_string()));
+                    if let Some(text) = text {
+                        edit.insert(&text);
+                    }
+                }
+                // 其它 Ctrl 组合（撤销之类）交给外面那套通用处理。
+                _ => return false,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+
+        let handled = match key {
+            "backspace" => {
+                edit.backspace();
+                true
+            }
+            "delete" => {
+                edit.delete_forward();
+                true
+            }
+            "left" => {
+                edit.move_to(edit.caret.saturating_sub(1), extend);
+                true
+            }
+            "right" => {
+                edit.move_to((edit.caret + 1).min(len), extend);
+                true
+            }
+            "home" => {
+                edit.move_to(0, extend);
+                true
+            }
+            "end" => {
+                edit.move_to(len, extend);
+                true
+            }
+            // 普通字符（数字、字母、点号）插在光标处，有选区就把选区顶掉。
+            _ => match event.keystroke.key_char.as_deref() {
+                Some(text) if !text.is_empty() => {
+                    edit.insert(text);
+                    true
+                }
+                _ => false,
+            },
+        };
+        if handled {
+            cx.stop_propagation();
+            cx.notify();
+        }
+        handled
+    }
+
+    /// 把关于页那一格的草稿写进配置（回车 / 点别处都算确认）。
+    fn commit_update_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.update_edit.take() else {
+            return;
+        };
+        self.text_marked = None;
+        let field = edit.field;
+        let value = edit.text.trim().to_string();
+        let store = self.config.clone();
+        let _ = store.borrow_mut().update(|config| match field {
+            UpdateField::ProxyHost => config.update_proxy_host = value.clone(),
+            // 端口只留数字：粘进来的 「7890 」或者 「:7890」都能救回来。
+            UpdateField::ProxyPort => config.update_proxy_port = field.filter(&value),
+        });
+        // 代理是全局的（只有更新会联网），改完立刻生效，不必等下次检查。
+        let address = store.borrow().get().proxy_address();
+        crate::platform::http::set_proxy(&address);
+        refresh_ui(window, cx);
+    }
+
+    /// 当前正在就地编辑的那段文字（字体搜索 → 设备改名 → 子菜单改名 → OSD 文字 →
+    /// 关于页的更新设置 → 黑名单输入）。
     ///
     /// 字体弹层排在第一位：它一开着就是模态的，键盘全归搜索框。
     fn text_edit(&self) -> Option<&str> {
@@ -9354,10 +10191,9 @@ impl Settings {
 
     /// 响度均衡这一页：全局开关 + 两个参数 + 已单独设置的应用。
     ///
-    /// 算法和这两个参数的语义照 TomSteady（`dsp_tom.dll` v1.4，Winamp 的 AGC 插件）。
-    /// 它面板上就两个滑块：`Desired Real Volume`（= 这里说「最大放大级别」）
-    /// 与 `Volume Slide Smoothness`（INI 里叫 `stepping`，= 「音量变化级别」，默认 8）。
-    /// 插件自己的说明文件原话是「这个插件音量控制得很细，它会自动调，没有需要设置的东西」。
+    /// 算法整块照抄 PotPlayer 的 `CAudioNormalizer`（见 `audio::normalizer`）。
+    /// 它内部只有两个旋钮：`+8` 目标峰值百分比（= 这里说的「最大放大级别」）
+    /// 与 `+16` 增益的定点小数位数（= 「音量变化级别」，原实现写死 8）。
     fn loudness_page(
         &self,
         config: &Config,
@@ -9379,8 +10215,8 @@ impl Settings {
             self.bind_loudness(|config| config.loudness.enabled = !config.loudness.enabled),
         );
 
-        // 两个参数对应 TomSteady 面板上那两个滑块，别的都没有 —— 它自己的
-        // 说明文件还写着「你不用调，它会自己调」。
+        // 原实现里这两个就是它仅有的两个字段，别的都没有 —— 增益怎么走、
+        // 什么时候压、什么时候抬，全在算法里，不开放。
         let level = self.number_row(
             "loudness-level",
             lang.pick("最大放大级别", "Max amplification"),
@@ -9398,8 +10234,8 @@ impl Settings {
             "loudness-smoothness",
             lang.pick("音量变化级别", "Volume change level"),
             lang.pick(
-                "越大越稳、越小越跟手；10 大约三四十秒走完一圈，1 是一下就到",
-                "Higher is steadier, lower follows faster; 10 takes tens of seconds to sweep",
+                "越大越稳（一格更细）、越小越跟手；默认 8 就是原实现自己的值",
+                "Higher is steadier (finer steps), lower follows faster; 8 is what the original uses",
             ),
             NumberField::LoudnessSmooth,
             config,
@@ -9540,7 +10376,7 @@ impl Settings {
             .into_any_element()
     }
 
-    /// 「触发」页：目前只有滚轮热区一件事。
+    /// 「区域触发」页：目前只有滚轮热区一件事。
     fn triggers_page(
         &self,
         config: &Config,
@@ -12067,7 +12903,33 @@ impl Settings {
                 .bg(theme::track())
                 .hover(|style| style.bg(theme::surface_hover()))
         };
-        button.into_any_element()
+        // 量下自己这块矩形（窗口内逻辑像素）：拖拽状态卡靠它判「拖回按钮上了」。
+        // 两块名单各一格，别互相覆盖（见字段注释）。
+        let slot = self.block_pick_button[match list {
+            BlockList::Block => 0,
+            BlockList::Exempt => 1,
+        }]
+        .clone();
+        button
+            .relative()
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        slot.set(Some((
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        )));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .left_0()
+                .top_0()
+                .size_full(),
+            )
+            .into_any_element()
     }
 
     /// 黑名单页的次按钮（添加… / 添加目录）。
@@ -12108,10 +12970,21 @@ impl Settings {
         }
         self.block_pick = Some(list);
         refresh_ui(window, cx);
+        // 拾取按钮自己的屏幕矩形（物理像素）：后台那条轮询靠它判「拖回按钮上了」。
+        // 拿不到就退回整窗判定（至少别把「取消」判成「要加这个程序」）。
+        let slot = match list {
+            BlockList::Block => &self.block_pick_button[0],
+            BlockList::Exempt => &self.block_pick_button[1],
+        };
+        let button_rect = slot
+            .get()
+            .and_then(|rect| crate::windows::platform::local_rect_to_screen(window, rect));
+        let source = crate::windows::platform::raw_hwnd(window).unwrap_or(0);
         cx.spawn(async move |this, cx| {
             // 先等两拍再看左键：按下和松开挨太近（也就是普通点击）时，
             // 这一轮里读到的已经是「松开了」，接着下面的「光标还在设置窗里」会挡掉。
             let mut waited = 0u32;
+            let mut hint: Option<crate::windows::pick_hint::Target> = None;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(30))
@@ -12120,7 +12993,26 @@ impl Settings {
                 if !crate::platform::app_pick::left_button_down() || waited > 20_000 {
                     break;
                 }
+                // 实时状态卡：拖到浏览器 / 游戏上时设置窗被压住，光看按钮什么都看不出来。
+                // 只在内容真的变了才推（`set_target` 自己会比对），没变时它只挪窗口。
+                let on_button = match button_rect {
+                    Some(rect) => crate::windows::platform::cursor_in_screen_rect(rect),
+                    None => crate::windows::platform::cursor_in_hwnd(source),
+                };
+                let target = crate::windows::pick_hint::Target::of(
+                    crate::platform::app_pick::window_under_cursor(),
+                    on_button,
+                );
+                if hint.as_ref() != Some(&target) {
+                    hint = Some(target.clone());
+                    let _ = cx.update(|cx| crate::gui::show_pick_hint(cx, Some(target)));
+                } else {
+                    // 内容没变但光标挪了：让卡片跟着走（里面只 set_frame，不重画）。
+                    let _ = cx.update(|cx| crate::gui::show_pick_hint(cx, hint.clone()));
+                }
             }
+            // 松手就收：判定结果由按钮 / 名单去交代，这张卡不留。
+            let _ = cx.update(|cx| crate::gui::show_pick_hint(cx, None));
             let picked = crate::platform::app_pick::window_under_cursor();
             let _ = this.update_in(cx, |this, window, cx| {
                 this.block_pick = None;
@@ -13653,9 +14545,22 @@ impl Settings {
         if let Some(tray) = crate::ui::footer_preview::unplaced_tray(config, lang, edit) {
             rows.push(tray);
         }
+        // 图标大小：13 是原来的尺寸；图标是矢量现画的，放大不会糊。
+        rows.push(self.number_row(
+            "footer-icon-size",
+            lang.pick("图标大小", "Icon size"),
+            lang.pick(
+                "页脚图标的边长（像素，11–22）；图标是矢量画的、按目标尺寸重新绘制，调大也是清晰的，不会像位图那样发虚。一行放不下时把光标放在页脚上用滚轮横向滚动。竖排面板太窄，固定用 13",
+                "Edge length of the footer icons in pixels (11–22). Icons are vector-drawn at the target size, so they stay sharp instead of turning blurry like a scaled bitmap. When the row gets wider than the panel, hover the footer and scroll to move it sideways. Vertical panels are too narrow and always use 13",
+            ),
+            NumberField::FooterIconSize,
+            config,
+            lang,
+            cx,
+        ));
         rows.push(self.note_row(lang.pick(
-            "上面那条就是面板底边的实际大小：拖按钮换位置（拖到空着的另一半就是搬到那一组），点右上角的 × 收起来，收起来的在「未放置」里点一下就能放回去。竖排面板太窄，只画右侧一组、而且只画图标",
-            "The strip above is the panel footer at actual size: drag a button to move it (drop it on the empty half to switch sides), click the × to take it off; anything taken off waits under “Not shown” and one click puts it back. Vertical panels are too narrow and only show the right group, icons only",
+            "上面那条就是面板底边的实际大小：拖按钮换位置（拖到空着的另一半就是搬到那一组），点右上角的 × 收起来，收起来的在「未放置」里点一下就能放回去。按钮上只有图标，鼠标停一会儿会浮出名字。竖排面板太窄，只画右侧一组",
+            "The strip above is the panel footer at actual size: drag a button to move it (drop it on the empty half to switch sides), click the × to take it off; anything taken off waits under “Not shown” and one click puts it back. Buttons are icon-only — rest the cursor on one to see its name. Vertical panels are too narrow and only show the right group",
         )));
         self.section(lang.pick("页脚按钮", "Footer buttons"), "pin", rows)
     }
@@ -17397,6 +18302,30 @@ impl Settings {
         .detach();
     }
 
+    /// 关于页那句临时提示（「群号已复制」，2.6 秒后自己消失）。
+    fn set_about_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        let seq = self
+            .about_notice
+            .as_ref()
+            .map(|(_, seq)| *seq)
+            .unwrap_or(0)
+            + 1;
+        self.about_notice = Some((text, seq));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.about_notice.as_ref().is_some_and(|(_, id)| *id == seq) {
+                    this.about_notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 「多久之前」：档列表用这个代替完整日期（这里不引时间库）。
     fn profile_age(age: Option<u64>, lang: Lang) -> String {
         let Some(age) = age else {
@@ -19085,7 +20014,585 @@ impl Settings {
         false
     }
 
-    fn about_page(&self, lang: Lang, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// 关于页的「检测更新」那一行：一句状态 + 一排按钮。
+    ///
+    /// 按钮就是「检测」，按来源分成 GitHub 和 Gitee 两颗：两家的 API 各查各的，
+    /// 国内点 Gitee 那颗，海外点 GitHub。查到有新版时左边会多一颗「更新」，
+    /// 点了才弹确认卡 —— 卡上再点一次「更新」才真的下载替换。
+    fn update_check_row(&self, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
+        use crate::update::{CheckState, Source};
+
+        let zh = !lang.is_en();
+        let state = crate::update::state();
+        let checking = matches!(state, CheckState::Checking);
+        let available = match &state {
+            CheckState::Available(release) => Some(release.clone()),
+            _ => None,
+        };
+        let (status, tone) = match &state {
+            CheckState::Idle => (
+                lang.pick("还没检测过", "Not checked yet").to_string(),
+                theme::text_tertiary(),
+            ),
+            CheckState::Checking => (
+                lang.pick("正在检测…", "Checking…").to_string(),
+                theme::text_secondary(),
+            ),
+            CheckState::Latest(source) => (
+                format!(
+                    "{} {} · {}",
+                    lang.pick("已是最新版本", "Up to date —"),
+                    crate::version(),
+                    source.name()
+                ),
+                theme::text_tertiary(),
+            ),
+            CheckState::Available(release) => (
+                format!(
+                    "{} {} · {}",
+                    lang.pick("发现新版本", "New version"),
+                    release.version,
+                    release.source.name()
+                ),
+                theme::text_primary(),
+            ),
+            CheckState::Failed(error) => (error.message(zh), theme::danger()),
+        };
+
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        if let Some(release) = available.clone() {
+            buttons.push(
+                div()
+                    .id("update-install")
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(3.))
+                    .rounded(px(theme::RADIUS_SMALL))
+                    .bg(theme::accent())
+                    .cursor_pointer()
+                    .text_size(theme::fs(11.))
+                    .text_color(theme::text_primary())
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        crate::gui::show_update_notice(cx, release.clone());
+                    }))
+                    .child(lang.pick("更新", "Update"))
+                    .into_any_element(),
+            );
+        }
+        for source in [Source::GitHub, Source::Gitee] {
+            buttons.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "update-check-{}",
+                        source.name().to_lowercase()
+                    )))
+                    .flex_none()
+                    .px(px(9.))
+                    .py(px(3.))
+                    .rounded(px(theme::RADIUS_SMALL))
+                    .bg(theme::track())
+                    .when(checking, |style| style.cursor_default())
+                    .when(!checking, |style| style.cursor_pointer())
+                    .text_size(theme::fs(11.))
+                    .text_color(if checking {
+                        theme::text_tertiary()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .when(!checking, |style| {
+                        style.hover(|style| style.bg(theme::surface_hover()))
+                    })
+                    .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                        if checking {
+                            return;
+                        }
+                        // 只查这一家：查不到就直说查不到，不偷偷换另一家 ——
+                        // 用户点 Gitee 是想知道 Gitee 通不通。
+                        crate::gui::check_updates(cx, Some(source));
+                        window.refresh();
+                    }))
+                    .child(format!("{} {}", lang.pick("检测", "Check"), source.name()))
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(9.))
+            .py(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(theme::fs(13.))
+                            .text_color(theme::text_primary())
+                            .child(lang.pick("检测更新", "Check for updates")),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme::fs(10.5))
+                            .text_color(tone)
+                            .child(status),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(buttons),
+            )
+            .into_any_element()
+    }
+
+    /// 关于页里「更新用的代理」那一行：地址、端口两个框分开填。
+    ///
+    /// 拆成两格而不是一个 `host:port`：一个框里既有冒号又有端口，用户很容易只填
+    /// 一半、或者把冒号打成全角，最后只看到一句「连不上服务器」，查不出哪儿错了。
+    fn proxy_row(&self, lang: Lang, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(9.))
+            .py(px(5.))
+            // 关掉代理时整行压暗：填了也不生效，得让人一眼看出来。
+            .when(!enabled, |style| style.opacity(0.5))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(theme::fs(13.))
+                            .text_color(theme::text_primary())
+                            .child(lang.pick("更新用的代理", "Proxy for updates")),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::fs(10.5))
+                            .text_color(theme::text_tertiary())
+                            .child(lang.pick(
+                                "地址填 IP 或域名，端口只填数字；两个都留空就跟随系统代理",
+                                "IP or host name plus a port; leave both empty to use the system proxy",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(self.update_value_box(
+                        UpdateField::ProxyHost,
+                        124.0,
+                        lang.pick("地址 / IP", "address"),
+                        enabled,
+                        cx,
+                    ))
+                    .child(self.update_value_box(
+                        UpdateField::ProxyPort,
+                        58.0,
+                        lang.pick("端口", "port"),
+                        enabled,
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// 一个可以就地编辑的值框：点哪站哪、可拖选、回车落盘、Esc 放弃。
+    ///
+    /// 自绘文本拿不到每个字的坐标，所以按字铺格子，再给每格切出左右两半当命中区
+    /// （左半 = 光标在这个字前面、右半 = 后面），拖动就是选区 —— 和 OSD 那些
+    /// 文字框同一套办法。
+    fn update_value_box(
+        &self,
+        field: UpdateField,
+        width: f32,
+        placeholder: &'static str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let stored = {
+            let config = self.config.borrow();
+            match field {
+                UpdateField::ProxyHost => config.get().update_proxy_host.clone(),
+                UpdateField::ProxyPort => config.get().update_proxy_port.clone(),
+            }
+        };
+        let editing = matches!(&self.update_edit, Some(edit) if edit.field == field);
+
+        let value: AnyElement = if editing {
+            let edit = self.update_edit.as_ref().unwrap();
+            let chars: Vec<char> = edit.text.chars().collect();
+            let len = chars.len();
+            let caret = edit.caret.min(len);
+            let anchor = edit.anchor.min(len);
+            let (sel_from, sel_to) = (caret.min(anchor), caret.max(anchor));
+            let caret_bar = || {
+                div()
+                    .w(px(1.5))
+                    .h(px(12.))
+                    .flex_none()
+                    .bg(theme::accent())
+                    .into_any_element()
+            };
+            let mut row = div()
+                .flex()
+                .items_center()
+                .h(px(14.))
+                .text_size(theme::fs(11.5))
+                .text_color(theme::text_primary());
+            // 空框也要看得见光标。
+            if len == 0 {
+                row = row.child(caret_bar());
+            }
+            for (index, ch) in chars.iter().enumerate() {
+                if index == caret && sel_from == sel_to {
+                    row = row.child(caret_bar());
+                }
+                let selected = sel_from <= index && index < sel_to;
+                let mut glyph = div()
+                    .id(SharedString::from(format!("{}-glyph-{index}", field.id())))
+                    .relative()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(14.))
+                    .when(selected, |style| style.bg(theme::accent_glow()))
+                    .child(ch.to_string());
+                for right in [false, true] {
+                    let to = index + usize::from(right);
+                    glyph = glyph.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "{}-hit-{index}-{}",
+                                field.id(),
+                                u8::from(right)
+                            )))
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(if right { 0.5 } else { 0.0 }))
+                            .w(relative(0.5))
+                            .cursor(gpui::CursorStyle::IBeam)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(
+                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let same = matches!(
+                                            &this.update_edit,
+                                            Some(edit) if edit.field == field
+                                        );
+                                        if !same {
+                                            // 上一格还开着：先把它的草稿落盘，别悄悄丢掉。
+                                            this.commit_update_field(window, cx);
+                                        }
+                                        this.begin_update_edit(
+                                            field,
+                                            Some(to),
+                                            event.modifiers.shift,
+                                        );
+                                        this.focus.focus(window, cx);
+                                        cx.notify();
+                                    },
+                                ),
+                            )
+                            .on_mouse_move(cx.listener(
+                                move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                                    drag_update_caret(this, field, to, event, cx);
+                                },
+                            )),
+                    );
+                }
+                row = row.child(glyph);
+            }
+            if caret == len && sel_from == sel_to {
+                row = row.child(caret_bar());
+            }
+            // 行尾空白：撑满框里剩下的宽度，点它等于按 End。
+            row.child(
+                div()
+                    .id(SharedString::from(format!("{}-tail", field.id())))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(px(14.))
+                    .when(sel_to == len && sel_from < len, |style| {
+                        style.bg(theme::accent_glow())
+                    })
+                    .cursor(gpui::CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let same = matches!(&this.update_edit, Some(edit) if edit.field == field);
+                            if !same {
+                                this.commit_update_field(window, cx);
+                            }
+                            this.begin_update_edit(field, None, event.modifiers.shift);
+                            this.focus.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(
+                        move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                            drag_update_caret(this, field, usize::MAX, event, cx);
+                        },
+                    )),
+            )
+            .into_any_element()
+        } else if stored.is_empty() {
+            div()
+                .truncate()
+                .text_size(theme::fs(11.5))
+                .text_color(theme::text_tertiary())
+                .child(placeholder)
+                .into_any_element()
+        } else {
+            div()
+                .truncate()
+                .text_size(theme::fs(11.5))
+                .text_color(theme::text_secondary())
+                .child(stored)
+                .into_any_element()
+        };
+
+        let bounds_cell = match field {
+            UpdateField::ProxyHost => self.update_host_bounds.clone(),
+            UpdateField::ProxyPort => self.update_port_bounds.clone(),
+        };
+        let mut boxed = div()
+            .id(SharedString::from(field.id()))
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(theme::RADIUS_SMALL))
+            .border_1()
+            .border_color(if editing {
+                theme::accent()
+            } else {
+                theme::border()
+            })
+            .bg(theme::surface_elevated())
+            .cursor_pointer()
+            .child(Self::measure_only_canvas(bounds_cell))
+            .child(value);
+        if enabled {
+            boxed = boxed.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
+                    // 点在这一格自己身上：别让根节点当成「点别处」把草稿提交了。
+                    cx.stop_propagation();
+                    // 点在内边距上（字的命中区之外）：光标放到末尾。
+                    this.begin_update_edit(field, None, false);
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                }),
+            );
+        } else {
+            // 代理关着：这两格只看不改，点了也不该弹出光标。
+            boxed = boxed.cursor_default();
+        }
+        boxed.into_any_element()
+    }
+
+    /// 点进关于页的某一格：没在编辑这一格就先铺一份草稿。
+    fn begin_update_edit(&mut self, field: UpdateField, caret: Option<usize>, extend: bool) {
+        // 代理关着时这两格是只读的（界面也压暗了）。
+        if !self.config.borrow().get().update_proxy_enabled {
+            return;
+        }
+        let fresh = !matches!(&self.update_edit, Some(edit) if edit.field == field);
+        if fresh {
+            let stored = {
+                let config = self.config.borrow();
+                match field {
+                    UpdateField::ProxyHost => config.get().update_proxy_host.clone(),
+                    UpdateField::ProxyPort => config.get().update_proxy_port.clone(),
+                }
+            };
+            self.update_edit = Some(FieldEdit::new(field, stored));
+        }
+        if let Some(edit) = self.update_edit.as_mut() {
+            let to = caret.unwrap_or_else(|| edit.len());
+            edit.move_to(to, extend);
+            // 从这一刻起鼠标移动就是在拖选区。
+            edit.drag = true;
+        }
+    }
+
+    /// 让「关于」页那个图标弹一下（点击 / 光标移进来）。
+    fn pulse_logo(&mut self, (amp, ms): (f32, u64)) {
+        self.about_logo_pulse = LogoPulse {
+            seq: self.about_logo_pulse.seq.wrapping_add(1),
+            amp,
+            ms,
+        };
+    }
+
+    /// 「关于」页顶上那一块：软件图标 + 名字 + 版本号。
+    ///
+    /// 图标点一下就换一种底 —— 两种底正是 exe 自带的那两张 app 图标 SVG：
+    /// 一张红底米线（`bolume-red-64.svg`）、一张米底红线（`bolume-cream-64.svg`）。
+    /// 按下和光标移进来都弹一下，曲线见 [`crate::ui::anim::press_bounce`]；
+    /// 动画只在 `ElementId` 变化时重播，所以重放靠 `about_logo_pulse.seq` 写进 id。
+    fn about_hero(&self, lang: Lang, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        /// 图标边长（逻辑像素）。
+        ///
+        /// **必须是 64**：位图是按「64 × 屏幕缩放」现画的，这个尺寸下 1 个源像素
+        /// 正好落在 1 个屏幕像素上，边是硬的。改成 46 那种不规则尺寸就得重采样，
+        /// 缩出来就是一圈锯齿。
+        const LOGO: f32 = 64.0;
+
+        let cream = self.about_logo_cream;
+        let pulse = self.about_logo_pulse;
+        let motion = self.config.borrow().get().ui_motion && !cx.reduce_motion();
+        // 位图的物理边长跟着屏幕缩放走：100% 是 64px、150% 是 96px。
+        let pixels = (LOGO * window.scale_factor()).round().max(1.0) as u32;
+
+        // 图是 app 图标那张原图（两色：底色 + 线条），不能走 `icon()` —— 那条路会把
+        // 整张 SVG 当成蒙版染成一种颜色，红底米线会糊成一块纯色板。
+        let art: AnyElement = match crate::ui::assets::logo_image(cream, pixels) {
+            Some(image) => {
+                // `flex_none` 不能省：弹性动画会把这张图撑到比格子大一点，
+                // 而弹性盒默认 `flex_shrink = 1` 会把它压回格子尺寸 ——
+                // 表现就是「点了半天，图标一点没长大」。
+                let picture = img(image).flex_none().w(px(LOGO)).h(px(LOGO));
+                // `seq == 0` 是刚打开设置页那一下：这时候不弹，别让人以为点到了什么。
+                if motion && pulse.seq > 0 {
+                    picture
+                        .with_animation(
+                            ElementId::Name(SharedString::from(format!(
+                                "about-logo-{}",
+                                pulse.seq
+                            ))),
+                            Animation::new(std::time::Duration::from_millis(pulse.ms.max(1))),
+                            move |element, progress| {
+                                // 只改这张图自己的边长，外面那个格子尺寸不动 ——
+                                // 图胀起来就往两边对称溢出，右边那两行字一动不动。
+                                let side =
+                                    px(LOGO * crate::ui::anim::press_bounce(progress, pulse.amp));
+                                element.w(side).h(side)
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    picture.into_any_element()
+                }
+            }
+            // 理论上不会走到（图是编进 exe 的）；真解不出来就留一块底色，别留空白。
+            None => div()
+                .size(px(LOGO))
+                .rounded(px(12.))
+                .bg(if cream {
+                    rgba(0xf2e5cbff)
+                } else {
+                    rgba(0xd6402aff)
+                })
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .py(px(11.))
+            .rounded(px(theme::RADIUS_CARD))
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::surface_sunken())
+            .child(
+                div()
+                    .id("about-logo")
+                    // 格子定死成图标原尺寸：动画只让图在里面胀缩，外面一行字一动不动。
+                    .w(px(LOGO))
+                    .h(px(LOGO))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.about_logo_cream = !this.about_logo_cream;
+                        this.pulse_logo(LogoPulse::press());
+                        cx.notify();
+                    }))
+                    // 光标移进来也弹一下：不用点就知道「这块能按」。幅度只有点击的
+                    // 四成、时间也短一截，免得只是路过就被弹一下。
+                    // 移出去不重放 —— 那一下没有必要，还会多看一遍回弹。
+                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                        if *hovered {
+                            this.pulse_logo(LogoPulse::hover());
+                            cx.notify();
+                        }
+                    }))
+                    .child(art),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(
+                                div()
+                                    .text_size(theme::fs(15.))
+                                    .text_color(theme::text_primary())
+                                    .child("Bolume"),
+                            )
+                            .child(
+                                // 版本号做成一颗小标签：和下面「版本」那行是同一个来源，
+                                // 一眼能对上（都读 `CARGO_PKG_VERSION`）。
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(theme::RADIUS_SMALL))
+                                    .bg(theme::accent_soft())
+                                    .text_size(theme::fs(9.5))
+                                    .text_color(theme::accent())
+                                    .child(format!("v{}", crate::version())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme::fs(10.5))
+                            .text_color(theme::text_tertiary())
+                            .child(lang.pick(
+                                "独立的 WASAPI 音量混合器",
+                                "A standalone WASAPI volume mixer",
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn about_page(&self, lang: Lang, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let row = |title: &'static str, value: String| -> AnyElement {
             div()
                 .flex()
@@ -19112,14 +20619,87 @@ impl Settings {
                 .into_any_element()
         };
 
-        vec![
+        // 更新那块：开关 + 两个来源的检测 + 两行可手输的设置。整套都读
+        // `update::state()`（后台线程写、这里读），检测结束后 gui 那边会 notify
+        // 一次把这一页重画。
+        let auto_check = self.config.borrow().get().check_updates;
+        // 代理开关：开关行和下面那两格读的是同一个值。
+        let proxy_on = self.config.borrow().get().update_proxy_enabled;
+
+        let updates = {
+            let store = self.config.clone();
+            self.section(
+                lang.pick("更新", "Updates"),
+                "restore",
+                vec![
+                    self.toggle_row(
+                        "check-updates",
+                        lang.pick("自动检查更新", "Check for updates automatically"),
+                        lang.pick(
+                            "启动后和每 12 小时查一次（先 Gitee、再 GitHub；只取版本号，不上传任何东西）",
+                            "Once at launch and every 12 hours (Gitee first, then GitHub; version number only, nothing is uploaded)",
+                        ),
+                        auto_check,
+                        move |window, cx| {
+                            let on = !store.borrow().get().check_updates;
+                            let _ = store.borrow_mut().update(|config| config.check_updates = on);
+                            // 刚打开就先查一次：不然得等到下次启动才知道有没有新版。
+                            if on {
+                                crate::gui::check_updates(cx, None);
+                            }
+                            refresh_ui(window, cx);
+                        },
+                    ),
+                    self.update_check_row(lang, cx),
+                    {
+                        let store = self.config.clone();
+                        self.toggle_row(
+                            "update-proxy-enabled",
+                            lang.pick("走代理更新", "Update through a proxy"),
+                            lang.pick(
+                                "打开后更新走下面填的地址和端口；关着就跟随系统 / IE 代理",
+                                "Off means follow the system proxy; on sends updates to the address below",
+                            ),
+                            proxy_on,
+                            move |window, cx| {
+                                let on = !store.borrow().get().update_proxy_enabled;
+                                let address = {
+                                    let _ = store
+                                        .borrow_mut()
+                                        .update(|config| config.update_proxy_enabled = on);
+                                    store.borrow().get().proxy_address()
+                                };
+                                // 立刻生效：只有更新会联网，改完就能试。
+                                crate::platform::http::set_proxy(&address);
+                                refresh_ui(window, cx);
+                            },
+                        )
+                    },
+                    self.proxy_row(lang, proxy_on, cx),
+                    div()
+                        .px(px(9.))
+                        .py(px(2.))
+                        .text_size(theme::fs(10.5))
+                        .text_color(theme::text_tertiary())
+                        .child(lang.pick(
+                            "GitHub 的发布包附件在 objects.githubusercontent.com 上，国内常常连不上；走 Gitee 镜像或自己的代理就能下动。自动检测只会在左下角「关于」上点一个红点，不弹窗；自己点「检测」查到的才弹卡。点「更新」才真的下载替换。",
+                            "GitHub serves release assets from objects.githubusercontent.com, which is often unreachable in mainland China — the Gitee mirror or your own proxy gets past it. Automatic checks only light a dot on About in the sidebar, no popup; only a check you start yourself opens the card. Nothing is downloaded until you press Update.",
+                        ))
+                        .into_any_element(),
+                ],
+            )
+        };
+
+        let mut out = vec![
+            self.about_hero(lang, window, cx),
+            updates,
             self.section(
                 lang.pick("关于", "About"),
                 "info",
                 vec![
                     row(
                         lang.pick("版本", "Version"),
-                        crate::version().to_string(),
+                        format!("Bolume {}", crate::version()),
                     ),
                     row(
                         lang.pick("配置文件", "Config file"),
@@ -19141,6 +20721,27 @@ impl Settings {
                         lang.pick("打开", "Open"),
                         |_, _| crate::platform::shell::open_url(ISSUES_URL),
                     ),
+                    // QQ 群：Issues 要 GitHub 账号，群里张口就能问，两条都留着。
+                    // 群号没法用链接直接拉人（得有群 key），所以做成「复制」——
+                    // 点完在下面出一行「群号已复制」，不然按下去没有任何反馈。
+                    {
+                        let this = cx.entity().downgrade();
+                        let title = lang.pick("反馈 QQ 群", "Feedback QQ group");
+                        let desc = format!(
+                            "{QQ_GROUP} · {}",
+                            lang.pick("复制群号加入", "copy the number")
+                        );
+                        let button = lang.pick("复制", "Copy");
+                        let copied = lang.pick("群号已复制", "Group number copied");
+                        self.action_row("feedback-qq", title, desc, button, move |_, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                QQ_GROUP.to_string(),
+                            ));
+                            let _ = this.update(cx, |this, cx| {
+                                this.set_about_notice(copied.to_string(), cx);
+                            });
+                        })
+                    },
                     // 捐赠打开的是窗口里的收款码浮层，不是外链 —— 收款码是张图，
                     // 得在这儿看。闭包拿不到 `self`，走弱引用回实体里翻开关。
                     self.action_row(
@@ -19161,16 +20762,31 @@ impl Settings {
                     ),
                 ],
             ),
+        ];
+        // 「群号已复制」：紧跟在上面那块下面，2.6 秒后自己消失。
+        if let Some((text, _)) = &self.about_notice {
+            out.push(
+                div()
+                    .px(px(9.))
+                    .py(px(1.))
+                    .text_size(theme::fs(10.5))
+                    .text_color(theme::text_secondary())
+                    .child(text.clone())
+                    .into_any_element(),
+            );
+        }
+        out.push(
             div()
                 .px(px(9.))
                 .text_size(theme::fs(10.5))
                 .text_color(theme::text_tertiary())
                 .child(lang.pick(
-                    "独立的 WASAPI 音量混合器，配置随程序目录走，不写注册表。",
-                    "A standalone WASAPI volume mixer. Portable config, nothing written to the registry.",
+                    "配置随程序目录走，不写注册表。",
+                    "Portable config, nothing written to the registry.",
                 ))
                 .into_any_element(),
-        ]
+        );
+        out
     }
 
     /// 捐赠浮层：整块背板压暗，中间一张收款码卡片。
@@ -19332,6 +20948,10 @@ impl Settings {
                 .as_ref()
                 .is_some_and(|base| Self::fields_differ(config, base, Some(page_keys)));
         let all_changed = self.config.borrow().is_dirty();
+        // 本页跟出厂默认还差不差。「初始化本页设置」就是把这一页拨回默认值，
+        // 已经一致的时候点了也没反应，干脆灰着 —— 跟上面「没有更改就撤不了」一个道理。
+        let page_off_default =
+            page_has_fields && Self::fields_differ(config, &Config::default(), Some(page_keys));
 
         // 菜单宽度给一个够用的定值：中文 / 英文的字宽差一倍，量不出一个通用的。
         let width = 208.0_f32;
@@ -19386,6 +21006,25 @@ impl Settings {
                                 cx.stop_propagation()
                             }),
                         )
+                        // 最上面一组：把这一页当成刚装上一样重来。放在这儿是因为
+                        // 「调乱了想从头调」是打开这个菜单最常见的原因，翻到最后一行
+                        // 去找太费劲。
+                        .child(caption(lang.pick("初始化", "Initialize")))
+                        .child(self.restore_item(
+                            "init-page",
+                            lang.pick("初始化本页设置", "Initialize this page").to_string(),
+                            page_off_default,
+                            Restore::factory(false),
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .h(px(1.))
+                                .flex_none()
+                                .my(px(4.))
+                                .mx(px(6.))
+                                .bg(theme::border()),
+                        )
                         .child(caption(lang.pick("恢复更改", "Revert changes")))
                         .child(self.restore_item(
                             "restore-page",
@@ -19425,14 +21064,8 @@ impl Settings {
                                 .mx(px(6.))
                                 .bg(theme::border()),
                         )
+                        // 本页那条已经在最上面的「初始化」里了，这里只留整份的。
                         .child(caption(lang.pick("恢复出厂设置", "Factory reset")))
-                        .child(self.restore_item(
-                            "reset-page",
-                            lang.pick("本页恢复出厂设置", "Reset this page").to_string(),
-                            page_has_fields,
-                            Restore::factory(false),
-                            cx,
-                        ))
                         .child(self.restore_item(
                             "reset-all",
                             lang.pick("全部恢复出厂设置", "Reset everything").to_string(),
@@ -20438,13 +22071,21 @@ impl Settings {
         config: &Config,
         lang: Lang,
         snapshot: &Snapshot,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let render_at = std::time::Instant::now();
         let scroll = self.scrolls[self.page.index()].clone();
         // 换页 / 换页签时内容淡入并轻轻上浮一点。开关在「外观 → 界面 → 界面动效」，
         // 关掉就一帧到位，不做任何过渡。
-        let motion = self.config.borrow().get().ui_motion && !cx.reduce_motion();
-        let anim_id = format!("settings-page-in-{}", self.page_anim);
+        //
+        // 连点导航时不播：上一次的淡入还没收尾，再起一段新的只会让画面一直在半透明
+        // 里打转，看着像「点了没反应」。这时直接一帧到位（见 `bump_page_anim`）。
+        let motion = self.config.borrow().get().ui_motion
+            && !cx.reduce_motion()
+            && !self.page_fade_skip.get();
+        let anim_id = format!("settings-page-in-{}", self.page_anim.get());
+        let build_at = std::time::Instant::now();
         let sections = match self.page {
             Page::General => self.general_page(config, lang, snapshot, cx),
             Page::Devices => self.devices_page(config, lang, snapshot, cx),
@@ -20457,8 +22098,17 @@ impl Settings {
             Page::Osd => self.osd_page(config, lang, cx),
             Page::Blocklist => self.blocklist_page(config, lang, cx),
             Page::Profiles => self.profiles_page(lang, cx),
-            Page::About => self.about_page(lang, cx),
+            Page::About => self.about_page(lang, window, cx),
         };
+        if fps_probe_enabled() {
+            // 累积到下一批 fps 一并报：单次构建的绝对值看不出趋势。
+            let ms = build_at.elapsed().as_secs_f64() * 1000.0;
+            self.build_ms.set(self.build_ms.get() + ms);
+            self.build_n.set(self.build_n.get() + 1);
+            // 从 render 进门到这里（≈"我们自己"的部分，不含 gpui 的布局 / 绘制 / 合成）。
+            self.render_ms
+                .set(self.render_ms.get() + render_at.elapsed().as_secs_f64() * 1000.0);
+        }
         let body = div()
             .id("settings-page")
             .flex_1()
@@ -20497,21 +22147,21 @@ impl Settings {
         if !motion {
             return body.into_any_element();
         }
-        // 200ms、三次缓出（`1-(1-t)^3`）：起手有点速度、结尾慢慢收住，
-        // 整段时间里都看得见变化。gpui 自带的 quint 太前倾 —— 190ms 的动画
-        // 85ms 就走完 95%，肉眼基本只剩「一下跳过去」。
+        // `PAGE_FADE_MS`、三次缓出（`page_easing`）：起手有点速度、结尾慢慢收住，
+        // 整段时间里都看得见变化。关窗那段动画就是这一段倒过来播（见 `render`），
+        // 所以两处必须共用同一组数值。
         //
         // 位移用 `relative().top()`（只挪画上去的位置，不参与布局），
         // 淡入过程中不会反复折算滚动区高度，不会引发布局抖一下。
         body.with_animation(
             ElementId::Name(anim_id.into()),
-            Animation::new(std::time::Duration::from_millis(200))
-                .with_easing(|t: f32| 1.0 - (1.0 - t).powi(3)),
+            Animation::new(std::time::Duration::from_millis(PAGE_FADE_MS))
+                .with_easing(page_easing),
             move |element, delta| {
                 element
                     .opacity(delta)
                     .relative()
-                    .top(px(10.0 * (1.0 - delta)))
+                    .top(px(PAGE_RISE_PX * (1.0 - delta)))
             },
         )
         .into_any_element()
@@ -20520,25 +22170,44 @@ impl Settings {
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 帧间隔统计（`dist/settings_fps.on` 存在时才真的记）：记的是「上一帧
+        // render 开始 → 这一帧开始」，也就是重绘节奏 —— 用户说「卡」量的就是这个。
+        if fps_probe_enabled() {
+            let now = std::time::Instant::now();
+            if let Some(last) = self.fps_at.replace(Some(now)) {
+                self.fps_spans
+                    .borrow_mut()
+                    .push(now.saturating_duration_since(last).as_secs_f32() * 1000.0);
+                self.flush_fps();
+            }
+        }
         self.remember_size(window, cx);
 
-        // 关窗淡出：按已经过去的毫秒数把整窗 alpha 压下去（界面不透明度是基准，
-        // 用户把它调低过也一样从「现在这么亮」淡到 0）。窗口本身是分层的
-        // （`apply_everything` 一直在用 `set_opacity`），所以这一步不用改布局、不用重画内容。
+        // 关窗动画：把打开时那段淡入**倒过来播** —— 同样是 200ms、同样三次缓出，
+        // 内容一边淡出一边往下沉 [`PAGE_RISE_PX`]，收尾刚好落到 0（见 `page_easing`）。
+        //
+        // 淡出压的是整窗 alpha（界面不透明度是基准，用户把它调低过也一样从「现在
+        // 这么亮」淡到 0）：窗口本身是分层的（`apply_everything` 一直在用
+        // `set_opacity`），这一步不用改布局。下沉只是把画上去的位置往下挪，
+        // 也不动布局。
         //
         // alpha 是 Win32 直接设的，不会自己推进 —— 得靠每帧 notify 再跑一次 render。
-        if let Some(started) = self.closing_at {
+        let closing = self.closing_at.map(|started| {
             let total = close_fade_ms() as f32 / 1000.0;
             let progress = (started.elapsed().as_secs_f32() / total).clamp(0.0, 1.0);
+            page_easing(progress)
+        });
+        if let Some(eased) = closing {
             crate::windows::platform::set_opacity(
                 window,
-                crate::ui::theme::ui_opacity() * (1.0 - progress),
+                crate::ui::theme::ui_opacity() * (1.0 - eased),
             );
             let this = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
                 let _ = this.update(cx, |_, cx| cx.notify());
             });
         }
+        let sink = closing.map_or(0.0, |eased| PAGE_RISE_PX * eased);
 
         let config = self.config.borrow().get().clone();
         let lang = config.language;
@@ -20606,7 +22275,7 @@ impl Render for Settings {
         }
 
         let sidebar = self.sidebar(lang, cx);
-        let page = self.page_view(&config, lang, &snapshot, cx);
+        let page = self.page_view(&config, lang, &snapshot, window, cx);
         let font_menu = self.font_menu_overlay(&config, lang, viewport, cx);
         let color_wheel = self.color_wheel_overlay(lang, viewport, cx);
         let device_menu = self.device_menu_overlay(&config, lang, &snapshot, viewport, cx);
@@ -20620,6 +22289,10 @@ impl Render for Settings {
         let apply_bar = self.apply_bar(lang, cx);
         let donate = self.donate_overlay(lang, cx);
 
+        // 外层只管占满窗口 + 接事件：**不画底色、也不做位移**。
+        // 布局根节点的相对位移会被丢掉（taffy 的根节点没有父级可偏移，`.top()`
+        // 落在它身上不生效 —— 实测关窗时内容一动都不动），所以底色和下沉都得
+        // 放在里面那层子节点上，见下面 `settings-body`。
         div()
             .size_full()
             .relative()
@@ -20632,9 +22305,6 @@ impl Render for Settings {
             .when_some(theme::ui_font_weight(), |style, weight| {
                 style.font_weight(weight)
             })
-            // 这扇窗的根底色要不透明：主题的 `surface` 留了 3% 透光，
-            // 不透明度给到 100% 时还会隐隐透出桌面。窗口级透明由 `ui_opacity` 管。
-            .bg(theme::surface_window())
             // 录快捷键时键盘事件只在有焦点的元素上派发，根节点就是那个焦点宿主；
             // 点别处（鼠标按下冒泡到这里）则视为放弃这一轮录制。
             .track_focus(&self.focus)
@@ -20662,6 +22332,10 @@ impl Render for Settings {
                     return;
                 }
                 if this.handle_osd_text_key(event, window, cx) {
+                    return;
+                }
+                // 关于页：Gitee 仓库 / 代理两行的手输。
+                if this.handle_update_field_key(event, window, cx) {
                     return;
                 }
                 // 黑名单的手动输入框：回车把这一行加进名单。
@@ -20710,6 +22384,16 @@ impl Render for Settings {
                     if this.editing.is_some() {
                         this.commit_number_if_outside(event.position, window, cx);
                     }
+                    // 关于页的代理两格同理：点在框里是在放光标 / 拖选区，不算失焦。
+                    if this.update_edit.is_some() {
+                        let inside = [&this.update_host_bounds, &this.update_port_bounds]
+                            .iter()
+                            .filter_map(|cell| cell.get())
+                            .any(|bounds| bounds.contains(&event.position));
+                        if !inside {
+                            this.commit_update_field(window, cx);
+                        }
+                    }
                     // 配置档的三个名字输入框：点在框里是在放光标、拖选区，不能算「点别处」。
                     // 以前这里无条件清 `profile_new`，点一下输入框自己编辑状态就没了。
                     let editing_name = this.profile_rename.is_some()
@@ -20754,6 +22438,8 @@ impl Render for Settings {
                     // 改名的落盘在捕获相位已经做过一次（见上面的 `capture_any_mouse_down`），
                     // 这里再兜一次 —— 走冒泡时它多半已经被子控件吞掉了，兜不住就算了。
                     this.blur_rename(window, cx);
+                    // 关于页的代理两格：点别处就当作确认（回车只是另一条路）。
+                    this.commit_update_field(window, cx);
                     this.commit_osd_text(window, cx);
                     // 黑名单那个框例外：点别处只交回键盘，草稿留着，
                     // 要真加进名单得点「添加」或回车。
@@ -20765,151 +22451,182 @@ impl Render for Settings {
                 }),
             )
             .child(
+                // 内容层：真正画出来的东西都在这里。
+                //
+                // 单独包一层是为了关窗时的「下沉」—— 布局根节点的相对位移会被丢掉
+                // （taffy 的根节点没有父级可偏移，`.top()` 落在它身上不生效），
+                // 所以底色和位移都得放在这层子节点上。
                 div()
-                    .h(px(42.))
-                    .px(px(14.))
-                    .flex_none()
+                    .id("settings-body")
+                    .size_full()
+                    .relative()
+                    // 关窗时整体往下沉（`sink` 由已过去的毫秒数算出来，平时是 0）：
+                    // 这正是打开时内容「上浮 10px」那一段的镜像。
+                    .top(px(sink))
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .border_b_1()
-                    .border_color(theme::border())
+                    .flex_col()
+                    // 这扇窗的底色要不透明：主题的 `surface` 留了 3% 透光，
+                    // 不透明度给到 100% 时还会隐隐透出桌面。窗口级透明由 `ui_opacity` 管。
+                    .bg(theme::surface_window())
                     .child(
-                        // 窗口是无边框自绘的，标题区域自己接管拖动（不含关闭按钮）。
-                        //
-                        // 拖动**等鼠标真动起来才开始**：按下就走系统的标题栏拖动环，
-                        // 那个模态环会把双击的第二下吞掉 —— 双击永远收不到 `click_count == 2`。
                         div()
-                            .id("settings-titlebar")
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|this, event: &gpui::MouseDownEvent, window, _| {
-                                    if event.click_count >= 2 {
-                                        // 双击标题栏 = 最大化 / 还原，跟系统标题栏一个手感。
-                                        this.titlebar_armed = false;
-                                        window.zoom_window();
-                                    } else {
-                                        this.titlebar_armed = true;
-                                    }
-                                }),
-                            )
-                            .on_mouse_move(cx.listener(
-                                |this, event: &gpui::MouseMoveEvent, window, _| {
-                                    if this.titlebar_armed
-                                        && event.pressed_button == Some(gpui::MouseButton::Left)
-                                    {
-                                        this.titlebar_armed = false;
-                                        window.start_window_move();
-                                    }
-                                },
-                            ))
-                            .on_mouse_up(
-                                gpui::MouseButton::Left,
-                                cx.listener(|this, _, _, _| this.titlebar_armed = false),
-                            )
-                            .child(icon("settings", 15.0, theme::text_secondary()))
-                            .child(
-                                div()
-                                    .text_size(theme::fs(13.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_primary())
-                                    .child(lang.pick("Bolume 设置", "Bolume Settings")),
-                            ),
-                    )
-                    .child(
-                        // 三横杠：恢复更改 / 恢复出厂设置。所有页都在同一个位置
-                        // （三颗窗口按钮左边），菜单里的「本页」跟着当前页走。
-                        div()
-                            .id("settings-restore-menu")
-                            .size(px(24.))
+                            .h(px(42.))
+                            .px(px(14.))
                             .flex_none()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .rounded(px(theme::RADIUS_SMALL))
-                            .cursor_pointer()
-                            .when(self.restore_menu_open, |style| {
-                                style.bg(theme::accent_soft())
-                            })
-                            .hover(|style| style.bg(theme::surface_hover()))
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, window, cx| {
-                                    this.restore_menu_open = !this.restore_menu_open;
-                                    window.refresh();
-                                    cx.notify();
-                                },
-                            ))
-                            .child(icon("menu", 14.0, theme::text_secondary())),
+                            .gap(px(8.))
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .child(
+                                // 窗口是无边框自绘的，标题区域自己接管拖动（不含关闭按钮）。
+                                //
+                                // 拖动**等鼠标真动起来才开始**：按下就走系统的标题栏拖动环，
+                                // 那个模态环会把双击的第二下吞掉 —— 双击永远收不到 `click_count == 2`。
+                                div()
+                                    .id("settings-titlebar")
+                                    .flex_1()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|this, event: &gpui::MouseDownEvent, window, _| {
+                                            if event.click_count >= 2 {
+                                                // 双击标题栏 = 最大化 / 还原，跟系统标题栏一个手感。
+                                                this.titlebar_armed = false;
+                                                window.zoom_window();
+                                            } else {
+                                                this.titlebar_armed = true;
+                                            }
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        |this, event: &gpui::MouseMoveEvent, window, _| {
+                                            if this.titlebar_armed
+                                                && event.pressed_button == Some(gpui::MouseButton::Left)
+                                            {
+                                                this.titlebar_armed = false;
+                                                window.start_window_move();
+                                            }
+                                        },
+                                    ))
+                                    .on_mouse_up(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|this, _, _, _| this.titlebar_armed = false),
+                                    )
+                                    .child(icon("settings", 15.0, theme::text_secondary()))
+                                    .child(
+                                        div()
+                                            .text_size(theme::fs(13.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child(lang.pick("Bolume 设置", "Bolume Settings")),
+                                    ),
+                            )
+                            .child(
+                                // 三横杠：恢复更改 / 恢复出厂设置。所有页都在同一个位置
+                                // （三颗窗口按钮左边），菜单里的「本页」跟着当前页走。
+                                div()
+                                    .id("settings-restore-menu")
+                                    .size(px(24.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(theme::RADIUS_SMALL))
+                                    .cursor_pointer()
+                                    .when(self.restore_menu_open, |style| {
+                                        style.bg(theme::accent_soft())
+                                    })
+                                    .hover(|style| style.bg(theme::surface_hover()))
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, window, cx| {
+                                            this.restore_menu_open = !this.restore_menu_open;
+                                            window.refresh();
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(icon("menu", 14.0, theme::text_secondary())),
+                            )
+                            .child(
+                                // 窗口按钮：最小化 / 最大化-还原 / 关闭。
+                                // 窗口是 `WindowDecorations::Client`（系统标题栏被去掉），
+                                // 这三颗都得自己画、自己接。
+                                titlebar_button("settings-min", "minimize")
+                                    .on_click(|_, window, _| window.minimize_window()),
+                            )
+                            .child(
+                                titlebar_button(
+                                    "settings-max",
+                                    if window.is_maximized() {
+                                        "restore"
+                                    } else {
+                                        "maximize"
+                                    },
+                                )
+                                .on_click(|_, window, _| window.zoom_window()),
+                            )
+                            .child(
+                                titlebar_button("settings-close", "close")
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, window, cx| this.request_close(window, cx),
+                                    )),
+                            ),
                     )
-                    .child(
-                        // 窗口按钮：最小化 / 最大化-还原 / 关闭。
-                        // 窗口是 `WindowDecorations::Client`（系统标题栏被去掉），
-                        // 这三颗都得自己画、自己接。
-                        titlebar_button("settings-min", "minimize")
-                            .on_click(|_, window, _| window.minimize_window()),
-                    )
-                    .child(
-                        titlebar_button(
-                            "settings-max",
-                            if window.is_maximized() {
-                                "restore"
-                            } else {
-                                "maximize"
-                            },
-                        )
-                        .on_click(|_, window, _| window.zoom_window()),
-                    )
-                    .child(
-                        titlebar_button("settings-close", "close")
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, window, cx| this.request_close(window, cx),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(sidebar)
-                    // 右半边是「页面 + 底部应用栏」：栏只横跨内容区，
-                    // 侧栏那条从标题栏一直通到底，不被切开。
                     .child(
                         div()
                             .flex()
-                            .flex_col()
                             .flex_1()
-                            .min_w_0()
                             .min_h_0()
-                            .child(page)
-                            .child(apply_bar),
-                    ),
+                            .child(sidebar)
+                            // 右半边是「页面 + 底部应用栏」：栏只横跨内容区，
+                            // 侧栏那条从标题栏一直通到底，不被切开。
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .child(page)
+                                    .child(apply_bar),
+                            ),
+                    )
+                    // 弹出层永远在最后：盖在侧栏和页面上，但不改窗口尺寸。
+                    .children(font_menu)
+                    .children(device_menu)
+                    .children(icon_picker)
+                    .children(tray_menu)
+                    // 色轮最后挂：它就是当前焦点，别的弹层都该被它盖住。
+                    .children(color_wheel)
+                    // 恢复菜单挂在模态之下：捐赠浮层开着时不该还能点它。
+                    .children(restore_menu)
+                    // 捐赠浮层是模态，压在所有弹层之上。
+                    .children(donate)
+                    // 互换配置的确认框也是模态，压在捐赠浮层之上。
+                    .children(profile_swap)
+                    // 删除配置的确认框和它同一层（两个不会同时开）。
+                    .children(profile_delete)
+                    // 复制配置的弹窗（带名字输入）也是同一层。
+                    .children(profile_copy)
+                    // 「有未保存的更改」是关窗前的最后一问，压在最上面。
+                    .children(confirm_close)
             )
-            // 弹出层永远在最后：盖在侧栏和页面上，但不改窗口尺寸。
-            .children(font_menu)
-            .children(device_menu)
-            .children(icon_picker)
-            .children(tray_menu)
-            // 色轮最后挂：它就是当前焦点，别的弹层都该被它盖住。
-            .children(color_wheel)
-            // 恢复菜单挂在模态之下：捐赠浮层开着时不该还能点它。
-            .children(restore_menu)
-            // 捐赠浮层是模态，压在所有弹层之上。
-            .children(donate)
-            // 互换配置的确认框也是模态，压在捐赠浮层之上。
-            .children(profile_swap)
-            // 删除配置的确认框和它同一层（两个不会同时开）。
-            .children(profile_delete)
-            // 复制配置的弹窗（带名字输入）也是同一层。
-            .children(profile_copy)
-            // 「有未保存的更改」是关窗前的最后一问，压在最上面。
-            .children(confirm_close)
     }
+}
+
+/// 设置页帧耗时探针开着没有（认哨兵文件，和 `trace.on` 一个路子）。
+///
+/// 计划任务起的常驻实例拿不到 shell 的环境变量，所以只认文件；判一次就缓存。
+fn fps_probe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("BOLUME_SETTINGS_FPS").is_some()
+            || std::path::Path::new("settings_fps.on").exists()
+            || std::path::Path::new("dist/settings_fps.on").exists()
+    })
 }
 
 /// 标题栏上的一颗窗口按钮（最小化 / 最大化 / 关闭）。
@@ -21192,12 +22909,16 @@ impl gpui::EntityInputHandler for Settings {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        self.text_edit().map(utf16_len)
+        match self.text_edit() {
+            Some(text) => Some(utf16_len(text)),
+            // 关于页那两格不算在 `text_edit()` 里（自己管光标），得单独报长度。
+            None => self.update_edit.as_ref().map(|edit| utf16_len(&edit.text)),
+        }
     }
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         // 只有真的在编辑某个名字时才接管文字输入（其余时候让系统关掉输入法）。
-        self.text_edit().is_some()
+        self.text_edit().is_some() || self.update_edit.is_some()
     }
 }
 
@@ -21240,6 +22961,12 @@ impl Settings {
         mark: bool,
         cx: &mut Context<Self>,
     ) {
+        // 关于页那两格自己按字符算光标 / 选区，走下面那套会错位。
+        if let Some(edit) = self.update_edit.as_mut() {
+            edit.ime(text, mark);
+            cx.notify();
+            return;
+        }
         // 先复制一份：下面要一边写回缓冲、一边更新光标，借用不能纠缠。
         let Some(current) = self.text_edit().map(|text| text.to_string()) else {
             return;
@@ -21304,6 +23031,49 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 关于页输入框的编辑行为：在光标处插字、退格删前一个、Delete 删后一个、
+    /// 全选后打字把整段顶掉。这几条是「不像输入框」的重灾区。
+    #[test]
+    fn field_edit_behaves_like_a_text_box() {
+        let mut edit = FieldEdit::new(UpdateField::ProxyHost, "127.0.0.1".to_string());
+        assert_eq!(edit.caret, 9, "点进已有的值时，光标停在末尾");
+        edit.backspace();
+        assert_eq!(edit.text, "127.0.0.");
+        edit.move_to(0, false);
+        edit.insert("a");
+        assert_eq!(edit.text, "a127.0.0.");
+        assert_eq!(edit.caret, 1, "插完光标跟着往后走");
+
+        // 光标停在 '2' 前面，按 Delete 删的是 '2' 而不是前一个字符。
+        edit.move_to(2, false);
+        edit.delete_forward();
+        assert_eq!(edit.text, "a17.0.0.");
+
+        // Ctrl+A 之后打字：整段换掉。
+        edit.select_all();
+        assert_eq!(edit.selected_text(), "a17.0.0.");
+        edit.insert("8.8.8.8");
+        assert_eq!(edit.text, "8.8.8.8");
+
+        // Shift + Home 只是把选区拉长，文字不动。
+        edit.move_to(0, true);
+        assert_eq!(edit.selection(), Some((0, 7)));
+        assert_eq!(edit.text, "8.8.8.8");
+    }
+
+    /// 端口那格只收数字、最多 5 位 —— 粘一整串 `127.0.0.1:7890` 也只留下数字。
+    #[test]
+    fn port_field_keeps_digits_only() {
+        let mut edit = FieldEdit::new(UpdateField::ProxyPort, String::new());
+        edit.insert("127.0.0.1:7890");
+        assert_eq!(edit.text, "12700", "只留数字，再截到 5 位");
+        edit.insert("0");
+        assert_eq!(edit.text, "12700", "满了就不再进字");
+        edit.select_all();
+        edit.insert("80");
+        assert_eq!(edit.text, "80", "全选替换不受长度影响");
+    }
 
     /// 每页那份字段清单要把 `Config` 的字段**分完**，且一页只收一次。
     ///
@@ -21788,5 +23558,33 @@ mod tests {
             Settings::duplicate_name(None, &[], Lang::En),
             "Main config (1)"
         );
+    }
+
+    /// 连点导航时不该再起一段新的淡入：上一段还没收尾就跳过去。
+    ///
+    /// 这是用户报的那个「动效开着连点切不过去、得等一会儿」的根因 —— 每次点击都
+    /// 把 200ms 淡入从头播，画面一直停在半透明里，看着像没反应。
+    #[test]
+    fn rapid_page_switches_skip_the_fade() {
+        let base = std::time::Instant::now();
+        // 第一次切换：没有「上一次」，照常播。
+        assert!(!super::page_fade_should_skip(None, base));
+        // 200ms 淡入跑到一半又点：跳过。
+        assert!(super::page_fade_should_skip(Some(base), base + std::time::Duration::from_millis(60)));
+        // 刚播完的瞬间（= 淡入时长）也算连点：跳过。
+        assert!(super::page_fade_should_skip(
+            Some(base),
+            base + std::time::Duration::from_millis(super::PAGE_FADE_MS)
+        ));
+        // 停手够久了：重新有动画。
+        assert!(!super::page_fade_should_skip(
+            Some(base),
+            base + std::time::Duration::from_millis(super::page_fade_rearm_ms())
+        ));
+        // 时刻倒退（理论上不会）：夹成 0 当作「刚点完」，宁可跳一次淡入也不能 panic。
+        assert!(super::page_fade_should_skip(
+            Some(base + std::time::Duration::from_millis(500)),
+            base
+        ));
     }
 }

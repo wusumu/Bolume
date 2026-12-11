@@ -16,6 +16,7 @@ mod startup;
 mod textvars;
 mod tray;
 mod ui;
+mod update;
 mod windows;
 
 #[cfg(feature = "gui")]
@@ -25,8 +26,20 @@ mod gui;
 ///
 /// Cargo 的版本必须写三段（`0.41.0`），界面上只留两段（`0.41`）。
 /// 版本按 0.01 一档往上走：0.41 → 0.49 → 0.50（不是 0.4.10）。
+///
+/// 到了整十那一档（`1.0.0`）末尾那个零不能丢：界面和标签、包名一律写 `1.00`，
+/// 和 `0.93` 一样是两位小数，所以这里点名补回来 —— 光 `strip_suffix(".0")`
+/// 只能得到 `1.0`，版本串一改就会出现「界面写 1.0、包名写 v1.00」对不上。
 pub fn version() -> &'static str {
     const RAW: &str = env!("CARGO_PKG_VERSION");
+    const WHOLE: &[(&str, &str)] = &[("1.0.0", "1.00")];
+    if let Some(shown) = WHOLE
+        .iter()
+        .find(|(raw, _)| *raw == RAW)
+        .map(|(_, shown)| *shown)
+    {
+        return shown;
+    }
     match RAW.strip_suffix(".0") {
         Some(short) => short,
         None => RAW,
@@ -205,6 +218,35 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|arg| arg == "--probe-radio") {
+        probe::run_radio();
+        return;
+    }
+
+    // 量图标墨迹占画布多少：用来给页脚图标做视觉大小归一。
+    if args.iter().any(|arg| arg == "--probe-icons") {
+        #[cfg(feature = "gui")]
+        probe::run_icons();
+        return;
+    }
+
+    // 开关移动热点的子进程入口（见 `platform::radio::set_hotspot_sync`）：
+    // 常驻进程自己**不**做这个动作，只起一个短命进程跑它，拿退出码当结果。
+    if let Some(index) = args.iter().position(|arg| arg == "--hotspot") {
+        let want = args.get(index + 1).is_some_and(|value| value == "on");
+        let landed = platform::radio::set_hotspot_in_process(want);
+        // 直接退出、不走析构：这一步之前调过 Tethering 的异步动作，
+        // 让 WinRT 对象在退出时慢慢析构反而会踩到那个段错误（结果已经拿到了）。
+        std::process::exit(i32::from(!landed));
+    }
+
+    if let Some(index) = args.iter().position(|arg| arg == "--probe-hotspot") {
+        // 用法：--probe-hotspot            只读状态
+        //       --probe-hotspot on|off     真去开关一次
+        probe::run_hotspot(args.get(index + 1).map(|value| value.as_str()));
+        return;
+    }
+
     if let Some(index) = args.iter().position(|arg| arg == "--probe-block") {
         // 可选一个 pid：不给就看当前前台窗口。
         let pid = args
@@ -235,12 +277,17 @@ fn main() {
     }
 
     if let Some(index) = args.iter().position(|arg| arg == "--probe-sound") {
-        // 用法：--probe-sound [音效名] [音量%]，例如 --probe-sound chime 90
+        // 用法：--probe-sound [音效名] [音量%] [应用音量%]
+        // 例：--probe-sound chime 90     设备口径
+        //     --probe-sound click 40 20 按「应用音量 20%」那条路播（音效跟着变轻）
         let style = args.get(index + 1).map(|value| value.as_str());
         let volume = args
             .get(index + 2)
             .and_then(|value| value.parse::<u32>().ok());
-        probe::run_sound(style, volume);
+        let app_level = args
+            .get(index + 3)
+            .and_then(|value| value.parse::<f32>().ok());
+        probe::run_sound(style, volume, app_level);
         return;
     }
 
@@ -302,6 +349,12 @@ fn main() {
         }
     }
 
+    // 常驻进程的调度档位：Windows 会把「不前台、不发声」的进程标成可节流，
+    // 整机一忙就把它排到队尾 —— 低级键盘钩子的回调超时会被系统直接摘掉，
+    // 表现就是「快捷键有时候像睡着了一样没反应」。详见 `platform::priority`。
+    #[cfg(feature = "gui")]
+    platform::priority::boost();
+
     #[cfg(feature = "gui")]
     gui::run(
         args.iter().any(|arg| arg == "--show"),
@@ -333,13 +386,42 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// 界面上要显示两段版本号（`0.41`），不是 Cargo 的三段（`0.41.0`）。
+    /// 界面上显示的版本号：两位小数（`0.93` / `1.00`）。
+    ///
+    /// 补丁号是真的（`1.0.1`）时得原样留着 —— 截成 `1.0` / `1.00` 就和上一版
+    /// 撞号了，更新检测那边也就分不出谁新。
+    ///
+    /// **主版本落到整十那一档不能再截**（`1.0.0` → `1.00`，不是 `1.0`）：
+    /// 界面、tag、包名一律两位小数，`1.0` 会让这三处对不上。以前这条按
+    /// `strip_suffix(".0")` 写死，升到 1.0 就炸；现在按「三段各自是什么」推，
+    /// 版本号怎么变都不该让这条挂掉。
     #[test]
-    fn version_is_shown_with_two_segments() {
+    fn version_keeps_patch_but_drops_trailing_zero() {
+        const RAW: &str = env!("CARGO_PKG_VERSION");
         let shown = version();
-        assert_eq!(shown.matches('.').count(), 1, "显示成 {shown} 了");
-        assert!(!shown.ends_with(".0"), "显示成 {shown} 了");
-        // 0.49 之后是 0.50：三位数字也得完整保留。
-        assert!(shown.starts_with("0."), "显示成 {shown} 了");
+
+        let parts: Vec<&str> = RAW.split('.').collect();
+        assert_eq!(parts.len(), 3, "Cargo 的版本必须三段，实际 {RAW}");
+        let expected = if parts[2] != "0" {
+            // 有真补丁号：原样三段。
+            RAW.to_string()
+        } else if parts[1] == "0" {
+            // 整十那一档：补回末尾的零（1.0.0 → 1.00）。
+            format!("{}.00", parts[0])
+        } else {
+            // 常规两位小数（0.93.0 → 0.93）。
+            format!("{}.{}", parts[0], parts[1])
+        };
+        assert_eq!(shown, expected, "版本显示对不上，实际 {shown}");
+        // 段数：两位小数两段，带补丁号三段。
+        let segments = shown.split('.').count();
+        assert!((2..=3).contains(&segments), "显示成 {shown} 了（段数不对）");
+        // 每一段都得是纯数字：`1.0b` 这种拼错要当场露出来。
+        for segment in shown.split('.') {
+            assert!(
+                segment.parse::<u32>().is_ok(),
+                "显示成 {shown} 了，`{segment}` 不是数字"
+            );
+        }
     }
 }

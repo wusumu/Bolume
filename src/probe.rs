@@ -8,6 +8,91 @@ use crate::{
     audio::{AudioCommand, AudioEngine, AudioEvent, Snapshot, volume_to_percent},
 };
 
+/// 把 `assets/icons` 里每张 SVG 渲染成 64×64，打印墨迹（alpha > 16）的外接框。
+///
+/// 页脚图标都按同一个边长画，但 SVG 的墨迹不一定填满画布 —— 蓝牙那种画满整格的
+/// 看着就比 wifi 那种四周留白的大一号。量出来才知道每个该缩多少做视觉归一。
+#[cfg(feature = "gui")]
+pub fn run_icons() {
+    use resvg::tiny_skia;
+    use resvg::usvg;
+
+    /// 量的时候用的画布边长：够大，误差不到一个像素。
+    const SIDE: u32 = 64;
+
+    let dir = std::path::Path::new("assets/icons");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        println!("读不到 {}", dir.display());
+        return;
+    };
+    let mut rows: Vec<(String, f32, f32, f32, f32)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("svg") {
+            continue;
+        }
+        let Ok(data) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(tree) = usvg::Tree::from_data(&data, &usvg::Options::default()) else {
+            println!("解析失败：{}", path.display());
+            continue;
+        };
+        let Some(mut pixmap) = tiny_skia::Pixmap::new(SIDE, SIDE) else {
+            continue;
+        };
+        let tree_size = tree.size();
+        let scale = SIDE as f32 / tree_size.width().max(tree_size.height()).max(1.0);
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_scale(scale, scale),
+            &mut pixmap.as_mut(),
+        );
+
+        let (mut x0, mut y0, mut x1, mut y1) = (SIDE as i32, SIDE as i32, -1i32, -1i32);
+        for y in 0..SIDE as i32 {
+            for x in 0..SIDE as i32 {
+                let alpha = pixmap.data()[((y as u32 * SIDE + x as u32) * 4 + 3) as usize];
+                if alpha > 16 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        if x1 < 0 {
+            continue;
+        }
+        let name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let side = SIDE as f32;
+        rows.push((
+            name,
+            (x1 - x0 + 1) as f32 / side,
+            (y1 - y0 + 1) as f32 / side,
+            x0 as f32 / side,
+            y0 as f32 / side,
+        ));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    println!(
+        "{:<24} {:>7} {:>7} {:>7} {:>7}",
+        "icon", "w%", "h%", "left%", "top%"
+    );
+    for (name, width, height, left, top) in rows {
+        println!(
+            "{name:<24} {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}%",
+            width * 100.0,
+            height * 100.0,
+            left * 100.0,
+            top * 100.0
+        );
+    }
+}
+
 pub fn run_icon(path: &str, pixels: u32) {
     let _apartment = crate::audio::com::ComApartment::init_mta();
     let paths = AppPaths::discover();
@@ -215,6 +300,77 @@ pub fn run_bt() {
     crate::platform::shell::bluetooth_panel();
     std::thread::sleep(Duration::from_secs(2));
     println!("已发送 ms-controlcenter:bluetooth");
+}
+
+/// 探针：把面板悬停卡片要用的连接信息原样打出来。
+///
+/// 卡片上写的 SSID、信号格数、IPv4、已连接蓝牙设备，都出自
+/// `platform::radio::link_info()`；这里单独跑一遍，省得为了看一眼数值去悬停。
+pub fn run_radio() {
+    // 只读连接信息。**不要把 `enabled_both()` 放在前面**：同一线程连着枚举两遍
+    // 无线电时 WinRT 会直接段错误（实测），生产代码里两条路各起一个线程，不会撞。
+    let info = crate::platform::radio::link_info();
+    println!("WiFi 已连接 = {}", info.wifi.connected);
+    println!("SSID = {:?}", info.wifi.ssid);
+    println!("信号 = {:?}（0..=5）", info.wifi.signal);
+    println!("IPv4 = {:?}", info.wifi.ipv4);
+    println!("WiFi 开着 = {} / 有网卡 = {}", info.wifi_on, info.wifi_present);
+    println!("蓝牙开着 = {} / 有硬件 = {}", info.bt_on, info.bt_present);
+    println!("已连接蓝牙设备 = {:?}", info.bt_devices);
+}
+
+/// 探针：移动热点能不能用、现在什么状态。
+///
+/// `NetworkOperatorTetheringManager` 在「没有可共享的连接」和「网卡不支持同时连 + 发」
+/// 两种情况下会直接构造失败，界面上表现为按钮点了没反应 —— 所以单独跑一遍，
+/// 看是哪一步断的。传 `on` / `off` 就真去开关一次（会真的动网卡）。
+///
+/// 两次 WinRT 调用各起一个线程：同一线程连着走两遍这类枚举有段错误的前科
+/// （见 `run_radio` 上面那段注释），这里照生产代码的分法来。
+pub fn run_hotspot(action: Option<&str>) {
+    // 每行都立刻刷出去：这个探针在某些状态下会段错误（见文件末尾那条注释），
+    // 管道里的 stdout 是块缓冲，不刷就整段丢掉，最后「崩在哪一行」都看不出来。
+    fn say(line: String) {
+        use std::io::Write;
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+    }
+    if let Some(action) = action {
+        let want = action == "on";
+        let landed = std::thread::spawn(move || crate::platform::radio::set_hotspot_sync(want))
+            .join()
+            .unwrap_or(false);
+        say(format!(
+            "{}热点 → 回读 {}",
+            if want { "开启" } else { "关闭" },
+            landed
+        ));
+        // 切换后隔多久去读：`BOLUME_HS_DELAY=<毫秒>`。用来量「切换完这一小段
+        // 时间窗里读状态会不会段错误」（已知会，见本文件末尾那条注释）。
+        let delay: u64 = std::env::var("BOLUME_HS_DELAY")
+            .ok()
+            .and_then(|raw| raw.trim().parse().ok())
+            .unwrap_or(0);
+        if delay > 0 {
+            say(format!("等 {delay}ms 再读"));
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    }
+    let info = std::thread::spawn(crate::platform::radio::hotspot)
+        .join()
+        .unwrap_or_default();
+    say(format!("能开热点 = {}", info.supported));
+    say(format!("正在开 = {}", info.on));
+    say(format!("热点名 = {:?}", info.ssid));
+    say(format!("已连接设备 = {}", info.clients));
+    for name in &info.devices {
+        say(format!("  · {name}"));
+    }
+    let unnamed = (info.clients as usize).saturating_sub(info.devices.len());
+    if info.on && unnamed > 0 {
+        say(format!("  （{unnamed} 台报不出名字，只计数）"));
+    }
+    say("读完，进程准备退出".to_string());
 }
 
 /// 探针：当前解析出来的主题 / 自选色（跟随系统 + Windows 强调色）。
@@ -426,8 +582,12 @@ pub fn run_sound_watch(seconds: f32) {
 /// 为什么不信引擎快照：空闲时快照是慢节奏的（一秒几份），而音效只有 20~300ms，
 /// 短的那几种正好落在两次采样中间 —— 拿快照判断会把「有声音」判成「没声音」。
 ///
-/// 用法：`--probe-sound [轻点名] [音量%]`，例如 `--probe-sound chime 90`。
-pub fn run_sound(style: Option<&str>, volume: Option<u32>) {
+/// 用法：`--probe-sound [轻点名] [音量%] [应用音量%]`，例如 `--probe-sound chime 90`。
+///
+/// 第三个参数专门用来看「调应用音量时音效跟着变轻」这条路：给了它就按
+/// [`crate::platform::sound::step_app`] 走（应用线性音量 = 这个百分比），
+/// 不给就还是设备口径的 [`crate::platform::sound::preview`]。
+pub fn run_sound(style: Option<&str>, volume: Option<u32>, app_level: Option<f32>) {
     let _apartment = crate::audio::com::ComApartment::init_mta();
     let Some(meter) = open_meter() else {
         println!("读不到默认端点的电平表，这个探针在这台机器上用不了");
@@ -465,8 +625,18 @@ pub fn run_sound(style: Option<&str>, volume: Option<u32>) {
     // 先量一段静息当基线：机器上正在放歌时这个值本来就高，要跟播放期间分开看。
     let baseline = read(Duration::from_millis(300));
     let mut loudest = 0.0f32;
+    if let Some(level) = app_level {
+        println!("按「应用音量 {level:.0}%」那一路播放（响度乘 app_scale）");
+    }
     for _ in 0..3 {
-        crate::platform::sound::preview(&config);
+        match app_level {
+            Some(level) => crate::platform::sound::step_app(
+                &config,
+                crate::config::VolumeGesture::AppDrag,
+                (level / 100.0).clamp(0.0, 1.0),
+            ),
+            None => crate::platform::sound::preview(&config),
+        }
         loudest = loudest.max(read(Duration::from_millis(350)));
         std::thread::sleep(Duration::from_millis(120));
     }

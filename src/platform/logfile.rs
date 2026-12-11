@@ -90,3 +90,14 @@ fn local_stamp() -> String {
         time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond, time.wMilliseconds
     )
 }
+
+/// 读一个「小开关文件」里写的数字（`None` = 没这个文件 / 内容不是数字）。
+///
+/// 调试用的哨兵都长这样：`dist/trace.on` 只看在不在，而需要带个取值的
+/// （比如复现「开机早期工作区还没扣掉任务栏」那种局面）就在文件里写一个数。
+/// 为什么不走环境变量：进程会为自己提权再起一份，环境变量在那一步就丢了。
+pub fn read_flag(name: &str) -> Option<u64> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let text = std::fs::read_to_string(exe_dir.join(name)).ok()?;
+    text.trim().parse::<u64>().ok().filter(|value| *value > 0)
+}

@@ -40,6 +40,7 @@ icon_assets!(
     "pin",
     "chevron-down",
     "chevron-up",
+    "chevron-right",
     "close",
     "minimize",
     "maximize",
@@ -67,6 +68,7 @@ icon_assets!(
     "wrench",
     "wifi",
     "bluetooth",
+    "hotspot",
     "pencil",
     "fold",
     "unfold",
@@ -225,6 +227,69 @@ pub fn donate_image() -> Option<std::sync::Arc<gpui::RenderImage>> {
     Some(std::sync::Arc::new(gpui::RenderImage::new(vec![
         image::Frame::new(buffer),
     ])))
+}
+
+/// 「关于」页顶上那个软件图标的两张底（红底米线 / 米底红线）。
+///
+/// 源是 exe 自带的那套 64px SVG（`assets/app_icon/bolume-*-64.svg`，和 `.ico`
+/// 里的 64px 帧同一张图）—— 不另画一份，改图标只改 `.ico` / `.svg` 那一套。
+///
+/// **为什么不用 `svg()` 直接画**：gpui 的 `svg()` 把整份 SVG 当蒙版，只按
+/// `text_color` 铺一种颜色（`paint_svg` → `render_alpha_mask`）。这个图标是
+/// 「红底 + 米色线条」两色，走那条路会糊成一块纯色板。所以这里自己光栅化。
+pub const LOGO_RED_SVG: &[u8] = include_bytes!("../../assets/app_icon/bolume-red-64.svg");
+pub const LOGO_CREAM_SVG: &[u8] = include_bytes!("../../assets/app_icon/bolume-cream-64.svg");
+
+/// 把内嵌的 app 图标光栅化成 `side` 物理像素见方的位图，**同一张同一个尺寸只解一次**。
+///
+/// 关键在「物理像素」：图标是 64 逻辑像素见方，这里按 `64 × 屏幕缩放` 出图，
+/// 交给 `img` 时逻辑尺寸正好也是 64 → 一个源像素对一个屏幕像素，不缩放、不重采样。
+/// 换成固定 256px 的位图再缩到 46px，就是设置页里看到的那些锯齿边。
+pub fn logo_image(cream: bool, side: u32) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    use std::{cell::RefCell, collections::HashMap, sync::Arc};
+    thread_local! {
+        /// [(底, 边长)] → 位图。窗口拖到另一块缩放不同的屏上会多出一个条目，
+        /// 条目数上限就是「用户用过的缩放档位数」，不会长。
+        static CACHE: RefCell<HashMap<(bool, u32), Arc<gpui::RenderImage>>> =
+            RefCell::new(HashMap::new());
+    }
+    let side = side.max(1);
+    CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(&(cream, side)) {
+            return Some(hit.clone());
+        }
+        let bytes = if cream { LOGO_CREAM_SVG } else { LOGO_RED_SVG };
+        let image = rasterize_logo(bytes, side)?;
+        cache.borrow_mut().insert((cream, side), image.clone());
+        Some(image)
+    })
+}
+
+/// 把那份 64px 的 SVG 光栅化到 `side × side`。
+///
+/// `tiny_skia::Pixmap` 存的是**预乘 alpha**（RGB 已经乘过 A），而 gpui 收的
+/// `RenderImage` 是直通 alpha —— 圆角外面那圈抗锯齿像素不反预乘会发暗，
+/// 在米色底上就是一圈脏边。
+fn rasterize_logo(svg: &[u8], side: u32) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side)?;
+    let scale = side as f32 / tree.size().width();
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut rgba = pixmap.data().to_vec();
+    for pixel in rgba.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        if alpha != 0 && alpha != 255 {
+            let unmultiply = 255.0 / f32::from(alpha);
+            for channel in &mut pixel[..3] {
+                *channel = (f32::from(*channel) * unmultiply).round().min(255.0) as u8;
+            }
+        }
+    }
+    rgba_image(rgba, side, side)
 }
 
 /// 把一张现成的 RGBA（straight alpha）位图交给 gpui 画。

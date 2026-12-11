@@ -311,6 +311,20 @@ pub struct TooltipFacts {
     /// 设备音量上限（没启用限制则为 `None`）。
     pub cap: Option<u32>,
     pub logarithmic: bool,
+    /// WiFi 摘要：连着网络时才有内容（`MyWiFi · 4/5`），关着或没连是空串
+    /// —— 模板里单独一行写 `{wifi}`，没连时整行自动消失。
+    pub wifi: String,
+    /// WiFi 状态，永远有内容（`已关闭` / `未连接` / SSID）。
+    pub wifi_state: String,
+    pub wifi_ssid: String,
+    pub wifi_signal: String,
+    pub wifi_ip: String,
+    /// 蓝牙摘要：有已连接设备时才有内容（`鼠标, 耳机`），否则空串。
+    pub bluetooth: String,
+    /// 蓝牙状态，永远有内容（`已关闭` / `没有设备` / `已连接 2 台`）。
+    pub bluetooth_state: String,
+    pub bt_devices: String,
+    pub bt_count: usize,
 }
 
 /// 一张托盘图标的外观参数。
@@ -692,6 +706,17 @@ fn tooltip_variable(name: &str, facts: &TooltipFacts, lang: Lang) -> Option<Stri
             .unwrap_or_default(),
         "time" => now_hm(),
         "name" => lang.pick("Bolume 音量", "Bolume Volume").to_string(),
+        // ---- WiFi / 蓝牙（托盘提示里可选，默认模板不带） ----
+        // `wifi` / `bluetooth` 是「有内容才显示」：没连网络时为空，单独一行会被丢掉。
+        "wifi" => facts.wifi.clone(),
+        "wifi_state" => facts.wifi_state.clone(),
+        "wifi_ssid" | "ssid" => facts.wifi_ssid.clone(),
+        "wifi_signal" | "signal" => facts.wifi_signal.clone(),
+        "wifi_ip" | "ip" => facts.wifi_ip.clone(),
+        "bluetooth" | "bt" => facts.bluetooth.clone(),
+        "bluetooth_state" | "bt_state" => facts.bluetooth_state.clone(),
+        "bt_devices" | "bluetooth_devices" => facts.bt_devices.clone(),
+        "bt_count" | "bluetooth_count" => facts.bt_count.to_string(),
         _ => return None,
     })
 }
@@ -812,8 +837,19 @@ fn is_wide_char(ch: char) -> bool {
 /// 这里不再 trim —— 对齐补上去的前导空格、自定义模式下的原样空格都是内容的一部分
 /// （模板自带的空白在 `render_tooltip` 里已经收拾过了）。
 fn join_lines(lines: Vec<String>) -> String {
+    // `szTip` 一共只有 127 个单元：模板里把两个其实一样的变量各写一行
+    // （`{bluetooth}` 和 `{bt_devices}` 就是同一份设备名单），等于白扔一半额度，
+    // 把真正想看的行挤到截断线外面去。完全相同的行只留第一份。
+    let mut kept: Vec<&String> = Vec::new();
+    for line in &lines {
+        // 空行是「原样」模式下刻意留的间距，不参与去重、也不丢。
+        if !line.trim().is_empty() && kept.iter().any(|prev| prev.as_str() == line.as_str()) {
+            continue;
+        }
+        kept.push(line);
+    }
     let mut out = String::new();
-    for (index, line) in lines.iter().enumerate() {
+    for (index, line) in kept.iter().enumerate() {
         if index > 0 {
             out.push_str("\r\n");
         }
@@ -834,23 +870,59 @@ fn clamp_chars(text: &str, max: usize) -> String {
 
 /// 按 UTF-16 单元截断 —— `szTip` 的额度就是按 UTF-16 算的，
 /// 中文占 1 个、emoji 占 2 个，按字节截会把字劈成两半。
+///
+/// 砍下去的位置尽量落在分隔符上：一个设备名被切一半（`MX Master 3S, WF-1000XM…`）
+/// 看着就像程序坏了，而系统这边是真的放不下。
 fn clamp_utf16(text: &str, max: usize) -> String {
     let mut units = 0;
-    let mut out = String::new();
+    let mut head = String::new();
+    let mut whole = true;
     for ch in text.chars() {
         let width = ch.len_utf16();
-        if units + width > max {
-            // 被截掉了：收一个省略号，它自己也占 1 个单元。
-            if out.chars().count() > 0 {
-                out.pop();
-            }
-            out.push('…');
-            return out;
+        // 留一个单元给收尾的省略号。
+        if units + width + 1 > max {
+            whole = false;
+            break;
         }
         units += width;
-        out.push(ch);
+        head.push(ch);
     }
+    if whole {
+        return text.to_string();
+    }
+    let mut out = trim_to_break(&head).to_string();
+    out.push('…');
     out
+}
+
+/// 把一段（已经快放不下的）文字回退到最近的分隔符。
+///
+/// 只往尾部 32 个字符里找：整串里最后一个逗号可能早得离谱，退到那里会丢掉大半条提示。
+/// 分隔符只认「行尾 / 逗号 / 顿号 / 间隔点」—— 空格太碎了，`BadPodsPro - Find My`
+/// 这种名字里就有空格，按空格退还是会切进名字中间。
+fn trim_to_break(text: &str) -> &str {
+    const BREAKS: [char; 5] = ['\n', '、', ',', '，', '·'];
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(32)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    match text[tail_start..]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| BREAKS.contains(ch))
+    {
+        Some((index, _)) => text[..tail_start + index]
+            .trim_end_matches(|ch: char| BREAKS.contains(&ch) || ch.is_whitespace()),
+        None => text,
+    }
+}
+
+/// 测试用：把内部那条截断规则露出来（`gui` 的用例要验证「不切进设备名」）。
+#[cfg(test)]
+pub(crate) fn clamp_for_test(text: &str, max: usize) -> String {
+    clamp_utf16(text, max)
 }
 
 /// 任务栏是否为浅色主题（决定图标用深色还是浅色）。
@@ -2098,7 +2170,64 @@ mod tests {
             mode: "百分比".to_string(),
             cap: None,
             logarithmic,
+            ..TooltipFacts::default()
         }
+    }
+
+    /// WiFi / 蓝牙那两个「可选」变量：有内容才占行，没内容整行消失；
+    /// 要稳定占一行就写 `_state` 那几个。
+    #[test]
+    fn wifi_and_bluetooth_lines_are_optional() {
+        let mut config = TooltipConfig::default();
+        config.enabled = true;
+        config.lines = vec![
+            "{name} {detail}".to_string(),
+            "{wifi}".to_string(),
+            "{bluetooth}".to_string(),
+        ];
+        // 没连网、没蓝牙设备：两行都是空串，被丢掉，只剩读数那一行。
+        let empty = facts("50%", 50, false, false);
+        assert_eq!(render_tooltip(&config, &empty, Lang::Zh), "Bolume 音量 50%");
+
+        // 连上了：两行都在，WiFi 带信号、蓝牙列设备名。
+        let mut linked = facts("50%", 50, false, false);
+        linked.wifi = "Office 5G · 4/5".to_string();
+        linked.bluetooth = "MX Master 3S, WH-1000XM5".to_string();
+        assert_eq!(
+            render_tooltip(&config, &linked, Lang::Zh),
+            "Bolume 音量 50%\r\nOffice 5G · 4/5\r\nMX Master 3S, WH-1000XM5"
+        );
+
+        // 状态版永远有字：关着的时候也写「已关闭」。
+        config.lines = vec!["{wifi_state} / {bluetooth_state}".to_string()];
+        let mut off = facts("50%", 50, false, false);
+        off.wifi_state = "已关闭".to_string();
+        off.bluetooth_state = "已关闭".to_string();
+        assert_eq!(
+            render_tooltip(&config, &off, Lang::Zh),
+            "已关闭 / 已关闭"
+        );
+    }
+
+    /// 单字段变量：`{wifi_ssid}` / `{bt_count}` 这类要能单独取。
+    #[test]
+    fn wifi_and_bluetooth_field_variables_expand() {
+        let mut config = TooltipConfig::default();
+        config.enabled = true;
+        config.lines = vec![
+            "{wifi_ssid} {wifi_signal} {wifi_ip}".to_string(),
+            "{bt_count} {bt_devices}".to_string(),
+        ];
+        let mut linked = facts("50%", 50, false, false);
+        linked.wifi_ssid = "Office 5G".to_string();
+        linked.wifi_signal = "4/5".to_string();
+        linked.wifi_ip = "192.168.1.7".to_string();
+        linked.bt_count = 2;
+        linked.bt_devices = "MX Master 3S, WH-1000XM5".to_string();
+        assert_eq!(
+            render_tooltip(&config, &linked, Lang::Zh),
+            "Office 5G 4/5 192.168.1.7\r\n2 MX Master 3S, WH-1000XM5"
+        );
     }
 
     /// 关掉自定义时的内置内容：第一行读数、第二行设备名。
@@ -2310,20 +2439,41 @@ mod tests {
     /// 总长按 UTF-16 截到 127（szTip 的硬限制），末尾给省略号。
     #[test]
     fn tooltip_is_clamped_to_sz_tip() {
-        let long_line = "{device}{device}{device}{device}".to_string();
         let config = TooltipConfig {
             enabled: true,
             lines: vec![
-                long_line.clone(),
-                long_line.clone(),
-                long_line.clone(),
-                long_line,
+                "{device}{device}{device}{device} 1".to_string(),
+                "{device}{device}{device}{device} 2".to_string(),
+                "{device}{device}{device}{device} 3".to_string(),
+                "{device}{device}{device}{device} 4".to_string(),
             ],
             ..Default::default()
         };
         let text = render_tooltip(&config, &facts("62%", 62, false, false), Lang::Zh);
         assert!(text.encode_utf16().count() <= crate::config::MAX_TOOLTIP_CHARS);
         assert!(text.ends_with('…'));
+    }
+
+    /// 两行内容一模一样时只留一份：`{bluetooth}` 和 `{bt_devices}` 是同一份名单，
+    /// 都写进去等于把一半额度扔了，后面的行反而被截掉。
+    #[test]
+    fn identical_lines_are_kept_once() {
+        let config = TooltipConfig {
+            enabled: true,
+            lines: vec![
+                "{device}".to_string(),
+                "{bluetooth}".to_string(),
+                "{bt_devices}".to_string(),
+            ],
+            ..Default::default()
+        };
+        let mut linked = facts("62%", 62, false, false);
+        linked.bluetooth = "BadPodsPro - Find My".to_string();
+        linked.bt_devices = "BadPodsPro - Find My".to_string();
+        assert_eq!(
+            render_tooltip(&config, &linked, Lang::Zh),
+            "扬声器 (Realtek)\r\nBadPodsPro - Find My"
+        );
     }
 
     /// 临时预览：把两种图标的各个档位拼成一张联系表（BMP），人工核对。

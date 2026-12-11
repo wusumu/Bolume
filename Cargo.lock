@@ -4,18 +4,20 @@ version = 4
 
 [[package]]
 name = "Bolume"
-version = "0.93.0"
+version = "1.0.0"
 dependencies = [
  "async-channel",
  "ddc",
  "ddc-winapi",
  "directories",
+ "flate2",
  "gpui-ce",
  "gpui_ce_platform",
  "gpui_ce_windows",
  "image",
  "log",
  "raw-window-handle",
+ "resvg",
  "serde",
  "serde_json",
  "tray-icon",

@@ -1,6 +1,6 @@
 //! Win32 窗口细节：无边框弹出窗的圆角/阴影、显示隐藏、精确定位。
 
-use gpui::{Bounds, Pixels, Window};
+use gpui::{Bounds, Pixels, Window, point, px, size};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HWND, RECT},
@@ -9,9 +9,9 @@ use windows::Win32::{
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
     },
     UI::WindowsAndMessaging::{
-        FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
-        GetTopWindow, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST,
+        BringWindowToTop, FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+        GetClientRect, GetForegroundWindow, GetTopWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST,
         HWND_TOP, HWND_TOPMOST, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
         SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
@@ -19,6 +19,8 @@ use windows::Win32::{
         WS_EX_TOPMOST, WS_SYSMENU, WS_THICKFRAME,
     },
 };
+
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 
 pub fn hwnd_of(window: &Window) -> Option<HWND> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -409,6 +411,8 @@ pub struct SlideRun {
     /// 滑进来还是滑出去。
     pub mode: SlideMode,
     /// 目标位置（逻辑像素，窗口左上角）。
+    ///
+    /// 只是**起步时**的目标：跑起来之后以 [`SlideHandle::retarget`] 为准。
     pub to: (f32, f32),
     /// 位移方向：`offset` 为正时往哪边挪。底任务栏 = (0, 1)（从下方上来）。
     pub direction: (f32, f32),
@@ -446,6 +450,25 @@ pub struct SlideHandle {
     /// 当前整窗不透明度（f32 的 bit 表示，不含用户设的界面不透明度）：
     /// 出场演到一半被呼出时，新的一段就从这儿接着淡回来。
     alpha: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// 当前的目标位置与方向（f32 的 bit 表示）。
+    ///
+    /// 动画线程每一帧都从这里现读，而不是用 `run.to` 那份拷贝。面板高度在动画
+    /// 中途变过就得靠它：**开机第一次弹出**时 DDC/CI 扫描晚到，亮度块在动画已经
+    /// 跑起来之后才挂上，面板从 257 长到 329，底边贴着的目标位置也得跟着上移。
+    /// 目标钉死在起步那一刻的话，动画照旧往旧位置落，面板整体偏下 —— 最下面一截
+    /// 正好压进任务栏（这一截又被任务栏的 z 序挡住，看着就是「被压住」）。
+    target: std::sync::Arc<Target>,
+}
+
+/// 动画线程每帧现读的目标位置 / 方向。
+///
+/// 线程退出后没人再读它，所以不需要「有效/失效」标记：`retarget` 只在
+/// [`SlideHandle::is_done`] 为 false 时才有意义，而最后那一帧写完之后线程就结束了。
+struct Target {
+    x: std::sync::atomic::AtomicU32,
+    y: std::sync::atomic::AtomicU32,
+    dir_x: std::sync::atomic::AtomicU32,
+    dir_y: std::sync::atomic::AtomicU32,
 }
 
 impl SlideHandle {
@@ -467,6 +490,25 @@ impl SlideHandle {
     /// 现在的不透明度是多少（0.0 ~ 1.0，不含界面不透明度设置）。
     pub fn alpha(&self) -> f32 {
         f32::from_bits(self.alpha.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// 换一个落点：**动画还在跑的时候**面板尺寸 / 位置变了就调它。
+    ///
+    /// 典型场景就是开机第一次弹出：DDC/CI 扫描晚到，亮度块在动画已经跑起来之后
+    /// 才挂上，面板高度中途变高。动画线程每一帧都从这儿现读目标，于是它下一帧
+    /// 就改往新位置落，不会停在起步那一刻算出来的旧地方。
+    ///
+    /// 必须和 [`Self::cancel`] 二选一：已经取消的那一段不再碰窗口，改目标没用。
+    pub fn retarget(&self, to: (f32, f32), direction: (f32, f32)) {
+        use std::sync::atomic::Ordering;
+        self.target.x.store(to.0.to_bits(), Ordering::SeqCst);
+        self.target.y.store(to.1.to_bits(), Ordering::SeqCst);
+        self.target
+            .dir_x
+            .store(direction.0.to_bits(), Ordering::SeqCst);
+        self.target
+            .dir_y
+            .store(direction.1.to_bits(), Ordering::SeqCst);
     }
 
     /// 让它别跑了：线程下一帧就退出，**不会再动窗口**。
@@ -497,11 +539,18 @@ pub fn run_slide(window: &Window, run: SlideRun) -> SlideHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let offset = Arc::new(AtomicU32::new(run.from.to_bits()));
     let alpha = Arc::new(AtomicU32::new(run.from_alpha.to_bits()));
+    let target = Arc::new(Target {
+        x: AtomicU32::new(run.to.0.to_bits()),
+        y: AtomicU32::new(run.to.1.to_bits()),
+        dir_x: AtomicU32::new(run.direction.0.to_bits()),
+        dir_y: AtomicU32::new(run.direction.1.to_bits()),
+    });
     let handle = SlideHandle {
         done: done.clone(),
         cancel: cancel.clone(),
         offset: offset.clone(),
         alpha: alpha.clone(),
+        target: target.clone(),
     };
     let Some(hwnd) = hwnd_of(window) else {
         done.store(true, Ordering::SeqCst);
@@ -523,8 +572,13 @@ pub fn run_slide(window: &Window, run: SlideRun) -> SlideHandle {
         }
 
         let place = |offset: f32, alpha: f32| {
-            let x = run.to.0 + run.direction.0 * offset;
-            let y = run.to.1 + run.direction.1 * offset;
+            // 目标位置每帧现读：中途重排（高度变了）就靠这一句让窗口改落新位置。
+            let tx = f32::from_bits(target.x.load(Ordering::SeqCst));
+            let ty = f32::from_bits(target.y.load(Ordering::SeqCst));
+            let dx = f32::from_bits(target.dir_x.load(Ordering::SeqCst));
+            let dy = f32::from_bits(target.dir_y.load(Ordering::SeqCst));
+            let x = tx + dx * offset;
+            let y = ty + dy * offset;
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -984,7 +1038,7 @@ unsafe fn set_window_alpha(hwnd: HWND, alpha: u8) {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
     }
     // 全透明 = 看不见，却还占着那块屏幕：不挂穿透的话点击会被它吃掉。
-    sync_click_through(hwnd, alpha);
+    unsafe { sync_click_through(hwnd, alpha) };
 }
 
 /// 整个窗口的不透明度（0.0 ~ 1.0），照搬 QcClip 的 `set_window_opacity`。
@@ -1116,6 +1170,38 @@ pub fn set_topmost(window: &Window, topmost: bool) {
     }
 }
 
+/// 露头，但既不抢焦点也不钉在最上层。
+///
+/// 「发现新版本」那张卡用它：它只是通知。抢焦点会打断用户正在打的字；
+/// `bring_to_front` 那种 `HWND_TOPMOST` 又会一直压在人家的全屏游戏上面。
+/// 顺手把可能残留的 topmost 摘掉（以前 `bring_to_front` 提过的话会留着）。
+pub fn show_quietly(window: &Window) {
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// 把普通窗口提到最前，但**不**设成置顶。
 ///
 /// 设置窗口用这个：`bring_to_front` 会走 `HWND_TOPMOST`，窗口一旦被它提过一次，
@@ -1140,12 +1226,45 @@ pub fn raise(window: &Window) {
 }
 
 /// 抢前台焦点（不用 gpui 的 activate：它会重放创建时的窗口位置，把面板弹回原点）。
+///
+/// 光调 `SetForegroundWindow` 是**不够**的：后台进程调它容易被前台锁挡回来，
+/// 窗口照样显示、Z 序也上去了，但「前台窗口」还是原来那个 —— 表现出来就是
+/// 用户说的那句「快捷键叫出来的面板焦点不在上面，得先点一下面板，再点别处才收」。
+/// （`observe_window_activation` 那条失焦收起全靠 `is_window_active`，
+/// 窗口没真正拿到前台，就永远等不到「active → 失焦」这一跳。）
+///
+/// 这里走 Win32 的老办法：先把本线程挂到当前前台线程的输入队列上
+/// （`AttachThreadInput`），本线程说「谁是前台」才作数；中间让窗口在 TOPMOST
+/// 组里走一趟，是为了拿到「前台候选」资格；最后再摘掉这次临时置顶 ——
+/// 本来就在置顶的面板（钉住的）摘不得，那样会把钉住状态一起弄丢。
 pub fn activate(window: &Window) {
     let Some(hwnd) = hwnd_of(window) else {
         return;
     };
     unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground == hwnd {
+            return;
+        }
+        let foreground_thread = if foreground.is_invalid() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let own_thread = GetCurrentThreadId();
+        let attached = foreground_thread != 0
+            && foreground_thread != own_thread
+            && AttachThreadInput(own_thread, foreground_thread, true).as_bool();
+        let was_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         let _ = SetForegroundWindow(hwnd);
+        if !was_topmost {
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        if attached {
+            let _ = AttachThreadInput(own_thread, foreground_thread, false);
+        }
     }
 }
 
@@ -1315,5 +1434,334 @@ pub fn taskbar_edge() -> TaskbarEdge {
         edge if edge == ABE_LEFT => TaskbarEdge::Left,
         edge if edge == ABE_RIGHT => TaskbarEdge::Right,
         _ => TaskbarEdge::Bottom,
+    }
+}
+
+/// 任务栏此刻实际占的那条矩形（屏幕物理像素，`(x, y, w, h)`）。
+///
+/// 为什么不能只信 `MonitorInfo.rcWork`：**开机后第一次**要摆面板时，系统报的
+/// 工作区有时还是整块屏（任务栏那条没被扣掉，explorer 刚铺完桌面、还没把
+/// 自动隐藏 / 停靠位置落进 shell 里）。按那个工作区算出来的面板底边就会压到
+/// 任务栏上 —— 而第一次弹出时窗口恰好又排在任务栏的 z 序之后（`behind_taskbar`），
+/// 于是最下面一截直接被任务栏吃掉，用户看到的就是「开机后第一次调出面板被
+/// 任务栏遮挡」，再调一次又正常（那时候工作区对了、z 序也提到前面了）。
+///
+/// 这里直接从 `Shell_TrayWnd` 的窗口矩形取事实：自动隐藏时它是 1px 细条（不算
+/// 遮挡），真实停靠时就是那条。取不到（explorer 重启 / 第三方任务栏）返回
+/// `None`，调用方按原样走。
+pub fn taskbar_rect() -> Option<(i32, i32, i32, i32)> {
+    let taskbar = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) }.ok()?;
+    if taskbar.0.is_null() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(taskbar, &mut rect) }.is_err() {
+        return None;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((rect.left, rect.top, width, height))
+}
+
+/// 相对光标的四个方位（拾取状态卡挂在光标右下）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Corner {
+    BottomRight,
+}
+
+/// 把「系统报的工作区」按任务栏的真实矩形收一收。
+///
+/// 正常情况这一步什么都不做（`rcWork` 本来就排掉了任务栏）。它只在一种时候
+/// 起作用：**开机后第一次**摆面板 —— explorer 刚铺完桌面，`rcWork` 有时还是
+/// 整块屏（任务栏那条没被扣掉）。按那个工作区摆出来的面板底边正好压到任务栏，
+/// 而第一次弹出时窗口又排在任务栏的 z 序之后（见 [`behind_taskbar`]），
+/// 于是最下面一截直接被任务栏吃掉。再调一次就正常了：那时候工作区对了。
+///
+/// 自动隐藏的任务栏只剩一条细线，它不挡任何东西，碰到就原样返回。
+///
+/// 参数与返回都是**逻辑像素**的 `(x, y, 宽, 高)`；`screen` 是整块屏，
+/// 用来确认这条任务栏确实长在这块屏上（多屏时不会去收邻屏的工作区）。
+pub fn work_area_without_taskbar(
+    area: (f32, f32, f32, f32),
+    screen: (f32, f32, f32, f32),
+    scale: f32,
+) -> (f32, f32, f32, f32) {
+    let Some(taskbar) = taskbar_rect() else {
+        return area;
+    };
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    // 物理 → 逻辑。
+    let taskbar = (
+        taskbar.0 as f32 / scale,
+        taskbar.1 as f32 / scale,
+        taskbar.2 as f32 / scale,
+        taskbar.3 as f32 / scale,
+    );
+    trim_area_for_taskbar(area, screen, taskbar)
+}
+
+/// [`work_area_without_taskbar`] 的纯逻辑部分（任务栏矩形直接给进来，方便单测）。
+fn trim_area_for_taskbar(
+    area: (f32, f32, f32, f32),
+    screen: (f32, f32, f32, f32),
+    taskbar: (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) {
+    let (tx, ty, tw, th) = taskbar;
+    // 自动隐藏时它只剩贴着屏幕边的一条细线（实测 2~3px）：不算遮挡。
+    const THIN: f32 = 4.0;
+    if tw <= THIN || th <= THIN {
+        return area;
+    }
+    let (sx, sy, sw, sh) = screen;
+    // 这条任务栏不在这块屏上（或者只沾了个边）：不动。
+    if tx + tw <= sx + 1.0
+        || tx >= sx + sw - 1.0
+        || ty + th <= sy + 1.0
+        || ty >= sy + sh - 1.0
+    {
+        return area;
+    }
+    let (ax, ay, aw, ah) = area;
+    let mut out = area;
+    let (a_right, a_bottom) = (ax + aw, ay + ah);
+    const EDGE: f32 = 1.0;
+    // 任务栏贴着哪条屏边、而工作区也顶到那条边 —— 才说明它是被多算进来的。
+    if th <= tw {
+        if (ty - sy).abs() <= EDGE && (ay - sy).abs() <= EDGE {
+            // 停在顶部。
+            let bottom = ty + th;
+            if bottom > ay + EDGE && bottom < a_bottom - EDGE {
+                out.1 = bottom;
+                out.3 = a_bottom - bottom;
+            }
+        } else if ((sy + sh) - (ty + th)).abs() <= EDGE && ((sy + sh) - a_bottom).abs() <= EDGE {
+            // 停在底部（最常见的那条）。
+            if ty < a_bottom - EDGE && ty > ay + EDGE {
+                out.3 = ty - ay;
+            }
+        }
+    } else if (tx - sx).abs() <= EDGE && (ax - sx).abs() <= EDGE {
+        // 停在左边。
+        let right = tx + tw;
+        if right > ax + EDGE && right < a_right - EDGE {
+            out.0 = right;
+            out.2 = a_right - right;
+        }
+    } else if ((sx + sw) - (tx + tw)).abs() <= EDGE && ((sx + sw) - a_right).abs() <= EDGE {
+        // 停在右边。
+        if tx < a_right - EDGE && tx > ax + EDGE {
+            out.2 = tx - ax;
+        }
+    }
+    let _ = ah;
+    out
+}
+
+/// 小窗贴着光标的某一角摆，并夹在当前显示器内。
+///
+/// 和 [`near_cursor_bounds`] 的区别：那个是「托盘旁边」的摆位（跟着任务栏那
+/// 条边翻方向），这个是**跟着光标**的摆位 —— 拖拽拾取时用户的眼睛在光标上，
+/// 卡片得贴在那儿，而且往哪个方向摆都不能压住光标本身（压住了就看不出指着谁）。
+pub fn cursor_corner_bounds(
+    window: &Window,
+    width: f32,
+    height: f32,
+    gap: f32,
+    corner: Corner,
+) -> Bounds<Pixels> {
+    let (cursor_x, cursor_y) = cursor_logical(window.scale_factor());
+    let area = crate::platform::monitors::handle_at_cursor()
+        .and_then(|handle| {
+            crate::platform::monitors::monitors()
+                .into_iter()
+                .find(|monitor| monitor.handle == handle)
+        })
+        .map(|monitor| monitor.bounds)
+        .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+
+    let (left, top) = match corner {
+        Corner::BottomRight => (cursor_x + gap, cursor_y + gap),
+    };
+    // 右边 / 下边放不下就翻到光标另一侧，而不是硬夹（夹过去就压在光标上了）。
+    let left = if left + width > area.0 + area.2 - 4.0 {
+        cursor_x - width - gap
+    } else {
+        left
+    };
+    let top = if top + height > area.1 + area.3 - 4.0 {
+        cursor_y - height - gap
+    } else {
+        top
+    };
+    let x = left.clamp(area.0 + 4.0, (area.0 + area.2 - width - 4.0).max(area.0 + 4.0));
+    let y = top.clamp(area.1 + 4.0, (area.1 + area.3 - height - 4.0).max(area.1 + 4.0));
+
+    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+}
+
+/// 把窗口内的一块逻辑矩形换算成**屏幕物理像素**矩形：`(左, 上, 右, 下)`。
+///
+/// 拖拽拾取的轮询跑在后台线程上，拿不到 `Window` —— 所以在按钮上量到位置的那一
+/// 刻（还在 UI 线程里）就先换算好存下来，之后只比整数坐标。
+pub fn local_rect_to_screen(window: &Window, rect: (f32, f32, f32, f32)) -> Option<(i32, i32, i32, i32)> {
+    let hwnd = hwnd_of(window)?;
+    let mut frame = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut frame) }.is_err() {
+        return None;
+    }
+    let scale = window.scale_factor();
+    let left = frame.left + (rect.0 * scale).round() as i32;
+    let top = frame.top + (rect.1 * scale).round() as i32;
+    let right = left + (rect.2 * scale).round() as i32;
+    let bottom = top + (rect.3 * scale).round() as i32;
+    Some((left, top, right, bottom))
+}
+
+/// 光标是不是压在指定的某个窗口矩形里（句柄来自 [`raw_hwnd`]）。
+///
+/// 后台线程（拖拽拾取的轮询）拿不到 `Window`，但记得住句柄 —— 用它判
+/// 「光标拖回设置窗了没有」，也就是「松手会取消」。
+pub fn cursor_in_hwnd(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+
+    if hwnd == 0 {
+        return false;
+    }
+    let mut position = POINT::default();
+    if unsafe { GetCursorPos(&mut position) }.is_err() {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.is_err() {
+        return false;
+    }
+    position.x >= rect.left
+        && position.x < rect.right
+        && position.y >= rect.top
+        && position.y < rect.bottom
+}
+
+/// 光标是不是压在屏幕上一块物理像素矩形里。
+///
+/// 和 [`local_rect_to_screen`] 是一对：那边在 UI 线程里换算，这边在后台轮询里比。
+pub fn cursor_in_screen_rect(rect: (i32, i32, i32, i32)) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut position = POINT::default();
+    if unsafe { GetCursorPos(&mut position) }.is_err() {
+        return false;
+    }
+    position.x >= rect.0 && position.x < rect.2 && position.y >= rect.1 && position.y < rect.3
+}
+
+/// 小窗贴着光标摆（按任务栏在哪条边翻方向），并夹在当前显示器工作区内。
+///
+/// 更新投放框和「发现新版本」提示都长在托盘旁边，摆位规则本来就该一致：
+/// 托盘一般在角落，不夹一下会有一半掉到屏幕外。
+pub fn near_cursor_bounds(window: &Window, width: f32, height: f32) -> Bounds<Pixels> {
+    /// 与光标 / 屏幕边的留白。
+    const GAP: f32 = 16.0;
+
+    let (cursor_x, cursor_y) = cursor_logical(window.scale_factor());
+    let area = crate::platform::monitors::handle_at_cursor()
+        .and_then(|handle| {
+            crate::platform::monitors::monitors()
+                .into_iter()
+                .find(|monitor| monitor.handle == handle)
+        })
+        .map(|monitor| monitor.bounds)
+        .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+
+    let (left, top) = match taskbar_edge() {
+        TaskbarEdge::Bottom => (cursor_x - width / 2.0, cursor_y - height - GAP),
+        TaskbarEdge::Top => (cursor_x - width / 2.0, cursor_y + GAP),
+        TaskbarEdge::Left => (cursor_x + GAP, cursor_y - height / 2.0),
+        TaskbarEdge::Right => (cursor_x - width - GAP, cursor_y - height / 2.0),
+    };
+    let x = left.clamp(area.0 + 4.0, (area.0 + area.2 - width - 4.0).max(area.0 + 4.0));
+    let y = top.clamp(area.1 + 4.0, (area.1 + area.3 - height - 4.0).max(area.1 + 4.0));
+
+    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_area_for_taskbar;
+
+    /// 1920×1080 主屏、底部 30px 任务栏，工作区正常（已排掉任务栏）：一个字都不动。
+    #[test]
+    fn keeps_area_when_taskbar_already_excluded() {
+        let area = (0.0, 0.0, 1920.0, 1050.0);
+        let screen = (0.0, 0.0, 1920.0, 1080.0);
+        let taskbar = (0.0, 1050.0, 1920.0, 30.0);
+        assert_eq!(trim_area_for_taskbar(area, screen, taskbar), area);
+    }
+
+    /// 开机第一次：系统报的工作区还是整屏（任务栏那条没被扣掉），得自己收掉。
+    #[test]
+    fn trims_area_when_taskbar_leaked_into_work_area() {
+        let area = (0.0, 0.0, 1920.0, 1080.0);
+        let screen = (0.0, 0.0, 1920.0, 1080.0);
+        let taskbar = (0.0, 1050.0, 1920.0, 30.0);
+        assert_eq!(
+            trim_area_for_taskbar(area, screen, taskbar),
+            (0.0, 0.0, 1920.0, 1050.0)
+        );
+    }
+
+    /// 任务栏在顶部 / 左 / 右，同样能收回来。
+    #[test]
+    fn trims_for_top_left_and_right_taskbars() {
+        let screen = (0.0, 0.0, 1920.0, 1080.0);
+        // 顶部 40px。
+        assert_eq!(
+            trim_area_for_taskbar(
+                (0.0, 0.0, 1920.0, 1080.0),
+                screen,
+                (0.0, 0.0, 1920.0, 40.0)
+            ),
+            (0.0, 40.0, 1920.0, 1040.0)
+        );
+        // 左侧 60px。
+        assert_eq!(
+            trim_area_for_taskbar(
+                (0.0, 0.0, 1920.0, 1080.0),
+                screen,
+                (0.0, 0.0, 60.0, 1080.0)
+            ),
+            (60.0, 0.0, 1860.0, 1080.0)
+        );
+        // 右侧 60px。
+        assert_eq!(
+            trim_area_for_taskbar(
+                (0.0, 0.0, 1920.0, 1080.0),
+                screen,
+                (1860.0, 0.0, 60.0, 1080.0)
+            ),
+            (0.0, 0.0, 1860.0, 1080.0)
+        );
+    }
+
+    /// 自动隐藏的任务栏只剩一条细线：不算遮挡，别去动工作区。
+    #[test]
+    fn ignores_auto_hidden_taskbar() {
+        let area = (0.0, 0.0, 1920.0, 1080.0);
+        let screen = (0.0, 0.0, 1920.0, 1080.0);
+        let taskbar = (0.0, 1078.0, 1920.0, 2.0);
+        assert_eq!(trim_area_for_taskbar(area, screen, taskbar), area);
+    }
+
+    /// 副屏上的任务栏不去收主屏的工作区。
+    #[test]
+    fn ignores_taskbar_on_another_monitor() {
+        let area = (0.0, 0.0, 1920.0, 1080.0);
+        let screen = (0.0, 0.0, 1920.0, 1080.0);
+        let taskbar = (1920.0, 1050.0, 1920.0, 30.0);
+        assert_eq!(trim_area_for_taskbar(area, screen, taskbar), area);
     }
 }

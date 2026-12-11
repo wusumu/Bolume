@@ -605,6 +605,9 @@ impl Default for TrayMenuConfig {
                 TrayMenuNode::action("legacy-playback"),
                 TrayMenuNode::action("legacy-recording"),
                 TrayMenuNode::separator(),
+                // 「关于」挨着「重启」摆：查版本 / 看更新和重启是同一类「收尾时才会点」的事，
+                // 而且它自己就是个入口（设置页最后那一页），不是一次性动作。
+                TrayMenuNode::action("about"),
                 // 重启摆在设置 / 退出前面（复查要重启一次很常见，默认就露出来）。
                 TrayMenuNode::action("restart"),
                 TrayMenuNode::action("settings"),
@@ -638,6 +641,26 @@ impl TrayMenuConfig {
             .position(|node| node.id == "quit")
             .unwrap_or(self.root.len());
         self.root.insert(index, TrayMenuNode::hidden_action(id));
+    }
+
+    /// 老配置补一个新动作，**默认露出来**，插在 `before` 前面。
+    ///
+    /// 和 [`Self::ensure_action`] 的区别只在两处：默认显隐是「开」，落点是「某一项之前」。
+    /// 有些条目天生就是个入口（比如「关于」），补进来却藏着眼睛，用户升级完只会觉得
+    /// 「不是说加了吗」。
+    ///
+    /// 已经存在就只把眼睛打开，位置不动 —— 用户自己排过的顺序不能挪。
+    pub fn ensure_visible_action_before(&mut self, id: &str, before: &str) {
+        if !self.contains(id) {
+            let index = self
+                .root
+                .iter()
+                .position(|node| node.id == before)
+                .or_else(|| self.root.iter().position(|node| node.id == "quit"))
+                .unwrap_or(self.root.len());
+            self.root.insert(index, TrayMenuNode::action(id));
+        }
+        self.set_action_visible(id, true);
     }
 
     /// 某个动作在菜单里**每一处**的显隐一起改（根菜单、子菜单都算）。
@@ -996,9 +1019,7 @@ pub struct FooterItemSpec {
     pub en: &'static str,
     /// 面板上的图标（`assets/icons` 里的名字）。
     pub icon: &'static str,
-    /// 横排时带文字（响度均衡 / 音量合成器这种）。竖排列太窄，一律只画图标。
-    pub label: bool,
-    /// 第一次进配置时摆在哪一边、默认显不显示。
+    /// 第一次进配置时摆在哪一边。
     pub side: FooterSide,
 }
 
@@ -1009,7 +1030,6 @@ pub const FOOTER_ITEMS: &[FooterItemSpec] = &[
         zh: "WiFi",
         en: "Wi-Fi",
         icon: "wifi",
-        label: false,
         side: FooterSide::Left,
     },
     FooterItemSpec {
@@ -1017,7 +1037,15 @@ pub const FOOTER_ITEMS: &[FooterItemSpec] = &[
         zh: "蓝牙",
         en: "Bluetooth",
         icon: "bluetooth",
-        label: false,
+        side: FooterSide::Left,
+    },
+    // 移动热点：把当前网络共享成 WiFi，等价于系统「移动热点」那个开关。
+    // 它**不自动开启** —— 状态完全跟系统走，只有用户点了那颗按钮才会去开。
+    FooterItemSpec {
+        id: "hotspot",
+        zh: "移动热点",
+        en: "Mobile hotspot",
+        icon: "hotspot",
         side: FooterSide::Left,
     },
     FooterItemSpec {
@@ -1025,7 +1053,6 @@ pub const FOOTER_ITEMS: &[FooterItemSpec] = &[
         zh: "响度均衡",
         en: "Loudness",
         icon: "levels",
-        label: true,
         side: FooterSide::Right,
     },
     FooterItemSpec {
@@ -1033,7 +1060,6 @@ pub const FOOTER_ITEMS: &[FooterItemSpec] = &[
         zh: "音量合成器",
         en: "Volume mixer",
         icon: "adjustments",
-        label: true,
         side: FooterSide::Right,
     },
     FooterItemSpec {
@@ -1041,7 +1067,6 @@ pub const FOOTER_ITEMS: &[FooterItemSpec] = &[
         zh: "设置",
         en: "Settings",
         icon: "settings",
-        label: false,
         side: FooterSide::Right,
     },
     FooterItemSpec {
@@ -1049,7 +1074,6 @@ pub const FOOTER_ITEMS: &[FooterItemSpec] = &[
         zh: "置顶",
         en: "Pin",
         icon: "pin",
-        label: false,
         side: FooterSide::Right,
     },
 ];
@@ -1085,17 +1109,29 @@ impl FooterItem {
 #[serde(default)]
 pub struct FooterConfig {
     pub items: Vec<FooterItem>,
+    /// 页脚图标的边长（逻辑像素）。默认 13，和以前写死的一样。
+    ///
+    /// 图标是矢量画的、按目标尺寸现光栅化（gpui 的 `paint_svg` 缓存键里带尺寸，
+    /// 而且按 2× 超采样），所以调多大都是清晰的，不是把 13px 的位图拉大。
+    pub icon_size: u32,
 }
 
 impl Default for FooterConfig {
     fn default() -> Self {
         Self {
             items: FOOTER_ITEMS.iter().map(FooterItem::from_spec).collect(),
+            icon_size: DEFAULT_FOOTER_ICON_SIZE,
         }
     }
 }
 
 impl FooterConfig {
+    /// 页脚图标边长：配置里的数字钳进可调范围（手改配置写成 100 也不会把页脚撑爆）。
+    pub fn icon_size(&self) -> f32 {
+        self.icon_size
+            .clamp(FOOTER_ICON_SIZE_RANGE.0, FOOTER_ICON_SIZE_RANGE.1) as f32
+    }
+
     pub fn index_of(&self, id: &str) -> Option<usize> {
         self.items.iter().position(|item| item.id == id)
     }
@@ -1281,13 +1317,68 @@ impl TooltipConfig {
             &self.lines
         }
     }
+
+    /// 模板里有没有用到 WiFi / 蓝牙那几个变量。
+    ///
+    /// 用到了才值得为托盘提示在后台去读连接信息（那要枚举网络配置和蓝牙设备，
+    /// 几十到几百毫秒）；没用到就让那条循环省掉这活。
+    pub fn wants_link_info(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.lines
+            .iter()
+            .chain(self.muted_lines.iter())
+            .any(|line| line_has_link_variable(line))
+    }
+}
+
+/// 这一行模板里有没有 `{wifi}`、`{bt_devices}` 这类连接信息变量。
+///
+/// 只认花括号里的变量名：普通文字里出现 "ip" / "bt" 不算 —— 用户手写的静态
+/// 文案（"Bluetooth off"）不该让后台白跑一趟枚举。
+fn line_has_link_variable(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            return false;
+        };
+        if link_variable_name(after[..close].trim()) {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
+}
+
+/// `tray::tooltip_variable` 里跟连接信息有关的那几个名字（大小写不敏感）。
+fn link_variable_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "wifi"
+            | "wifi_state"
+            | "wifi_ssid"
+            | "ssid"
+            | "wifi_signal"
+            | "signal"
+            | "wifi_ip"
+            | "ip"
+            | "bluetooth"
+            | "bt"
+            | "bluetooth_state"
+            | "bt_state"
+            | "bt_devices"
+            | "bluetooth_devices"
+            | "bt_count"
+            | "bluetooth_count"
+    )
 }
 
 /// 启动时要恢复的一台设备的开关状态。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct StartupDeviceState {
-    pub id: String,
+pub struct StartupDeviceState {    pub id: String,
     pub name: String,
     pub enabled: bool,
 }
@@ -1492,6 +1583,9 @@ impl StartupProfile {
 /// 压缩比 / 平均窗口 / 最大增益）收成两个（`loudness.level` 最大放大级别、
 /// `loudness.smoothness` 音量变化级别）。老配置里那五个字段反序列化时被忽略，
 /// 落到新默认值 —— 默认仍然是「关」，所以老配置读进来音量行为照旧。
+/// （0.93 起算法整块换成 PotPlayer 的 `CAudioNormalizer`，见 `audio::normalizer`；
+/// **字段一个都没动**，`level` / `smoothness` 直接对应它的两个字段，所以不需要
+/// 迁移、也不占 rev 号。TomSteady 那套已经全删了。）
 /// rev 72：主题去掉黑 / 灰 / 白三套预设（`theme` / `theme_light` / `theme_dark` 三个
 /// 字段一起删），打底只剩深色 / 浅色两套模板，外观全由底色 + 强调色决定。
 /// 亮暗两档的底色给了默认值（浅色档倒数第一个、深色档第四个），老配置里空着
@@ -1510,7 +1604,7 @@ impl StartupProfile {
 /// rev 77：「按下时不发送原始按键」改成**默认开**。原来的理由（老配置行为不变）在
 /// 实际使用里站不住：配了 `Ctrl+Alt+方向键` 的人几乎都是想独占那颗键，漏给前台
 /// 反而让页面翻一页。这一版连同已经存下来的 `false` 一起翻成 `true`。
-const CONFIG_REV: u32 = 77;
+const CONFIG_REV: u32 = 78;
 
 /// 面板弹出动画的风格。
 ///
@@ -5125,6 +5219,12 @@ pub const DEFAULT_FLYOUT_WIDTH: u32 = 384;
 /// 音量面板宽度可调范围（逻辑像素）：再窄行里的名字就全被截没了。
 pub const FLYOUT_WIDTH_RANGE: (u32, u32) = (300, 620);
 
+/// 面板页脚图标的默认边长（逻辑像素），和以前的写死值一样。
+pub const DEFAULT_FOOTER_ICON_SIZE: u32 = 13;
+/// 页脚图标可调范围（逻辑像素）：11 以下 13px 那套细节就糊在一起了；
+/// 22 已经是 36 高的页脚能装下的上限（按钮要跟着撑到 30）。
+pub const FOOTER_ICON_SIZE_RANGE: (u32, u32) = (11, 22);
+
 /// 面板里音量条的默认粗细（逻辑像素），和滑条自己的默认值一致。
 pub const DEFAULT_PANEL_BAR_THICKNESS: u32 = 6;
 /// 面板音量条粗细可调范围（逻辑像素）：比 2 还细就看不见了，比 20 粗会顶到名字上。
@@ -5308,36 +5408,39 @@ pub struct AppLoudness {
 
 /// 响度均衡。
 ///
-/// 算法照 TomSteady（Winamp 的 AGC 插件，Tom St Denis 写的 `dsp_tom.dll` v1.4）：
-/// 每 26ms 一块（Winamp 的 1152 采样块），量出这一块**乘完当前增益之后**的峰值，
-/// 跟目标峰值比 —— 超了就往下走一格，不到就往上走一格，一格 = 满量程的 `1/2^级别`。
-/// 连续往上走 128 块之后步长再乘上级别（安静素材不用等半分钟才抬起来）。
+/// 算法是 ffmpeg `af_dynaudnorm.c` 的**因果**移植（依据与改造说明见
+/// `audio::normalizer` 的模块文档）。要点：
 ///
-/// 两个参数直接对应插件面板上的两个滑块（反汇编 `dsp_tom.dll` 得到的原值）：
+/// * 每一帧先按 `bound()` 软拐点算出**目标增益**（`erf` 软饱和，所以轻内容能
+///   抬几十倍、响内容立刻压下去，输出峰值恒贴目标），再用高斯核把相邻帧的增益
+///   抹平 —— 「先算对，再抹平」，不像逐格积分那样一段一段追；
+/// * 原版是**非因果**的：41 帧 × 500ms ≈ 20.5 秒的积压（实测 `dist/ffmpeg.exe`
+///   走管道，`g=41` 要 21 秒才吐第一块）。实时流用不了，所以窗口改成只看过去，
+///   并加了「只限涨不限跌」的变化率钳制（内容突然变响必须立刻压，抬可以慢）。
 ///
-/// | 这里 | 插件里的名字 | 范围 | 默认 |
-/// |------|--------------|------|------|
-/// | `level` | Desired Real Volume | 0–100 | 75 |
-/// | `smoothness` | Volume Slide Smoothness（INI 里叫 `stepping`）| 5–10 | 8 |
+/// 两个参数对应的就是 dynaudnorm 的那两个：
 ///
-/// 插件把 `stepping` 同时当定点小数位数用（`1<<stepping` = 100%），所以它的滑块
-/// 最低只给到 5；我们内部用 f32、步长按 `1/2^级别` 算，1–10 都能用
-/// （1 = 一块变 50%，10 = 一千块才走完一圈）。
+/// | 这里 | dynaudnorm 参数 | 默认 | 本项目的默认 |
+/// |------|-----------------|------|-------------|
+/// | `level` | `p` 目标峰值 | 0.95 | 100 |
+/// | `smoothness` | `shift`（定点位数） | — | 8 |
+///
+/// `smoothness` 在 dynaudnorm 里没有对应物（它用 `f64`）；留着是因为设置页
+/// 还有这一项、旧配置里也存着，改它只影响诊断显示，不改算法。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoudnessConfig {
     pub enabled: bool,
-    /// 最大放大级别（1–100，%）：目标峰值占满量程的百分比。
+    /// 目标峰值（1–100，%）：占满量程的百分比，对应 dynaudnorm 的 `p`。
     ///
-    /// 也就是「最多能放大到多响」—— 100% 就是把声音推到满刻度附近
-    /// （插件里的硬保护是 30000/32768 ≈ 91.6%，到那儿之前就开始压），
-    /// 1% 等于几乎不放大。插件默认 75，这里默认满档 100：均衡的意义就是
-    /// 「该多响就多响」，压着上限反而听不出它干活。
+    /// 也就是「最响推到多响」。PotPlayer 默认 75，这里默认 100：均衡的意义就是
+    /// 「该多响就多响」，压着上限反而听不出它干活（实际取值还会被下面的
+    /// [`Self::target`] 收到防削顶线以内）。
     pub level: u32,
-    /// 音量变化级别（1–10）：一格走多远。
+    /// 音量变化级别（1–10）：定点小数位数（dynaudnorm 里没有对应物）。
     ///
-    /// 数值越大越稳（从静音走到满增益要 `2^级别` 块 ≈ 26ms × 2^级别），
-    /// 越小越跟手。插件默认 8（约 6.7 秒走完，实测就是它）。
+    /// **dynaudnorm 用 `f64`，没有定点**，这一项只为兼容旧配置与设置页留着；
+    /// 改它不影响算法，只影响诊断行怎么显示增益。
     pub smoothness: u32,
 }
 
@@ -5352,72 +5455,31 @@ impl Default for LoudnessConfig {
 }
 
 impl LoudnessConfig {
-    /// 引擎采样节拍（毫秒）。跟以前一样每 15ms 采一次会话峰值。
+    /// 引擎采样节拍（毫秒）：每 15ms 采一次会话峰值、看一眼要不要开接管流。
     pub const TICK_MS: u32 = 15;
-    /// 插件的一个处理块（毫秒）：Winamp 一块 1152 采样，44.1kHz 下 26.1ms。
-    /// 所有「一格」「一张票」都是按块算的，所以引擎要按块攒够时间才决策。
-    pub const BLOCK_MS: u32 = 26;
-    /// 插件里的「防止削顶」线：`30000/32768`，块内峰值超过它就直接压一格。
-    pub const CLIP_LEVEL: f32 = 30000.0 / 32768.0;
-    /// 连续抬升多少块之后步长乘上级别（`[0x100723cc] >= 0x80`）。
-    pub const FAST_AFTER: u32 = 128;
-    /// 预测器投票的饱和值和判决线（插件里那张 0x07 起的表，8 上 7 下）。
-    pub const VOTE_MAX: i32 = 15;
-    pub const VOTE_UP: i32 = 8;
-    pub const VOTE_DOWN: i32 = 7;
-    /// 输出（峰值 × 增益）超过目标的这个倍数，就按比例往回走，不再只投票。
-    ///
-    /// 1.5 倍 = +3.5dB：到这个程度已经「明显过响」，再用插件的 8 票投票去降
-    /// 就太慢（视频里的瞬态只有一两块）。见 `Steady::step` 的说明。
-    pub const OVER_FIT: f32 = 1.5;
 
-    /// 增益越过 1.0 多少才值得开接管流。
+    /// 低于这个峰值就当「这一帧没有内容」，别为它开接管流。
     ///
-    /// 和 1.0 之间留 2% 死区（0.17dB，听不出来）：正好压在 1.0 上时，
-    /// 接管流会建了又拆 —— 每拆一次原声都要掉一下再回来，听着一顿一顿。
-    pub const BOOST_ENGAGE: f32 = 1.02;
-    /// 低于这个峰值就当「这一块没有内容」，增益一动都不动。
-    ///
-    /// 0.001 ≈ -60dB，人耳在这个电平上已经听不出内容了。不加这条的话，
-    /// 对话间隙、曲间空白、视频缓冲的静音块全都在「不到目标」那一支里投票，
-    /// 把增益一路堆到上限 —— 下一句一开口就是几倍的爆音（用户听到的
-    /// 「一开始播放突然很大声、音质很差地响几百毫秒」就是它）。
+    /// 0.001 ≈ -60dB。静着的应用（暂停的视频、后台浏览器）一直挂着一条接管流
+    /// 会把它的会话音量按在 2%，用户去调音量时看到的是「拖不动」。
     pub const MIN_PEAK: f32 = 0.001;
-    /// 增益上限（4 倍 = +12dB）。
+
+    /// 防削顶线（`30000/32768`）。
     ///
-    /// 插件里 `vol` 也有上限（否则安静素材会把底噪一起抬成巨响）。插件跑在
-    /// Winamp 的 DSP 链里，面对的是「音频文件音轨基本顶到满幅」——那里 8 倍
-    /// （+18dB）几乎碰不到。
-    ///
-    /// 接在系统混音上是另一回事：播放器自己的音量旋钮在素材**之后**，用户把
-    /// 播放器音量调到 20%，会话电平表读到的峰值就只有 0.05 上下（-26dB）——
-    /// 8 倍会长期贴着上限跑，输出在 2 倍和 8 倍之间来回摆（实测 DOpus 播视频，
-    /// 12dB 的反复抽动，听感就是「一直往响里叠、很炸」）。4 倍能覆盖到 0.23
-    /// （-12.7dB）的素材，静的那一头不再硬顶；真要更响，把 `level` 调低的收益
-    /// 和风险都更明确（那是「响到多响」的旋钮，不是这个上限）。
-    pub const MAX_GAIN: f32 = 4.0;
+    /// `Normalizer`（dynaudnorm）靠 `bound()` 软饱和，**不会硬削**，正常不会越过
+    /// 这条线；这里拿它给目标留余量，避免目标刚好压在满刻度上。
+    pub const CLIP_LEVEL: f32 = 30000.0 / 32768.0;
 
     /// 目标峰值（线性幅度）。`level` 是百分比。
     ///
-    /// 内部钳到防削顶线以下（`CLIP_LEVEL × 0.99 ≈ 90.6%`）：目标高过削顶线的话，
-    /// 「到了目标」和「削顶了要压」两支会互相打架，增益在 0.86–0.97 之间来回跳，
-    /// 听感是持续发抖。插件里同样有这个矛盾（`level` 拉到 100 时目标就是 100%，
-    /// 而削顶线在 91.6%），只是它跑在 Winamp 的 DSP 链里、抖动被播放器自己的
-    /// 音量盖住了；接在系统混音上必须收掉。
+    /// 内部钳到防削顶线以下（`CLIP_LEVEL × 0.99 ≈ 90.6%`）：目标贴着满刻度时，
+    /// 软拐点的饱和区会和「到了目标」互相打架，增益在边界上抖。留 10% 余量
+    /// 就不会碰到那一档。
     pub fn target(&self) -> f32 {
         let want = self.level.clamp(1, 100) as f32 / 100.0;
         want.min(Self::CLIP_LEVEL * 0.99)
     }
 
-    /// 一格走多远（增益单位）。`smoothness` 就是定点小数位数。
-    pub fn step(&self) -> f32 {
-        1.0 / (1u32 << self.smoothness.clamp(1, 10)) as f32
-    }
-
-    /// 一拍（15ms）合多少块（26ms）。引擎按块攒够才走一步。
-    pub fn blocks_per_tick(&self) -> f32 {
-        Self::TICK_MS as f32 / Self::BLOCK_MS as f32
-    }
 }
 
 /// 开机自启的落地方式。
@@ -5480,6 +5542,24 @@ pub struct Config {
     pub hide_on_focus_lost: bool,
     /// 开机自启动。
     pub launch_at_login: bool,
+    /// 自动检查更新（默认关）。
+    ///
+    /// 这是整个程序唯一会主动联网的功能，所以必须由用户自己开：启动后查一次
+    /// GitHub 的最新 release，之后每 12 小时再查一次。查到也只有一张提示卡，
+    /// 点「更新」才真的下载 —— 不会偷偷替换用户的程序。
+    pub check_updates: bool,
+    /// 更新时走自己填的代理（默认关）。
+    ///
+    /// 关着的时候地址、端口那两格只是留着备查，不参与连接 —— 免得填了一半就把
+    /// 更新弄坏，还没法一眼看出是这里的原因。
+    pub update_proxy_enabled: bool,
+    /// 更新用的代理主机（IP 或域名），留空跟随系统 / IE 代理。
+    ///
+    /// 和端口分成两个字段是给文本框用的：一个框里塞 `host:port`，用户很容易
+    /// 只填一半（`127.0.0.1`）、或者把冒号打成全角，最后报「连不上」还查不出原因。
+    pub update_proxy_host: String,
+    /// 更新用的代理端口，和 [`Config::update_proxy_host`] 配对（只收数字）。
+    pub update_proxy_port: String,
     /// 开机自启用哪种方式落地（注册表 / 计划任务）。
     pub launch_method: LaunchMethod,
     /// 启动时以管理员身份运行。
@@ -5990,6 +6070,10 @@ impl Default for Config {
             logarithmic_min_db: -40,
             hide_on_focus_lost: true,
             launch_at_login: false,
+            check_updates: false,
+            update_proxy_enabled: false,
+            update_proxy_host: String::new(),
+            update_proxy_port: String::new(),
             launch_method: LaunchMethod::default(),
             run_as_admin: false,
             show_system_sounds: true,
@@ -6159,6 +6243,25 @@ fn slot_axis(cursor: f32, len: f32, f: f32, gap: f32) -> f32 {
 }
 
 impl Config {
+    /// 把设置页那两个框拼成 `http.rs` 要的 `host:port`。
+    ///
+    /// 主机空 = 不填代理（跟随系统 / IE）。端口空或者不是数字就只给主机，
+    /// 让 WinHTTP 自己处理 —— 比在这里瞎猜一个 1080 好。
+    pub fn proxy_address(&self) -> String {
+        // 开关关着 = 不填代理，跟「跟随系统」是同一件事。
+        if !self.update_proxy_enabled {
+            return String::new();
+        }
+        let host = self.update_proxy_host.trim();
+        if host.is_empty() {
+            return String::new();
+        }
+        match self.update_proxy_port.trim().parse::<u16>() {
+            Ok(port) if port != 0 => format!("{host}:{port}"),
+            _ => host.to_string(),
+        }
+    }
+
     /// 音量面板宽度（逻辑像素）：配置里的数字钳进可调范围。
     pub fn flyout_width(&self) -> f32 {
         self.flyout_width
@@ -6739,6 +6842,15 @@ impl ConfigStore {
         });
         if let Some(segments) = legacy_brightness_segments {
             config.brightness.scroll_step = (100 / segments).max(1);
+            migrated = true;
+        }
+        // rev 78：托盘右键多了「关于」。
+        //
+        // 补节点要单独做一次：老配置的菜单树里根本没有这一项。而且它是入口不是偶发动作，
+        // 补进来就**露着**（`ensure_action` 那套是藏着眼睛补的），位置摆在「重启」上面 ——
+        // 查版本 / 点更新和重启本来就是收尾时连着做的一串事。
+        if config.config_rev < 78 {
+            config.tray_menu.ensure_visible_action_before("about", "restart");
             migrated = true;
         }
         // rev 76：快捷键页两个页签（音频 / 屏幕）的「按住连续触发」拆成各自一份。
@@ -7401,6 +7513,59 @@ fn clear_readonly(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 托盘提示模板里到底有没有写 WiFi / 蓝牙变量：只为这个决定要不要后台去读。
+    #[test]
+    fn tooltip_link_variables_are_detected() {
+        let mut tooltip = TooltipConfig::default();
+        // 没开自定义：内置模板不带这些变量，不用读。
+        assert!(!tooltip.wants_link_info());
+        tooltip.enabled = true;
+        tooltip.lines = vec!["{name} {detail}".to_string()];
+        assert!(!tooltip.wants_link_info());
+        // 普通文字里出现 ip / bt 不算。
+        tooltip.lines = vec!["Bluetooth off · ship it".to_string()];
+        assert!(!tooltip.wants_link_info());
+        // 花括号里的才算，大小写不敏感，静音那套也算。
+        tooltip.lines = vec!["{wifi}".to_string()];
+        assert!(tooltip.wants_link_info());
+        tooltip.lines = vec!["{name}".to_string()];
+        tooltip.muted_lines = vec!["{BT_DEVICES}".to_string()];
+        tooltip.muted_enabled = true;
+        assert!(tooltip.wants_link_info());
+        // 认不出的变量不算。
+        tooltip.muted_lines = vec!["{wifi_but_typo}".to_string()];
+        assert!(!tooltip.wants_link_info());
+    }
+
+    /// 代理拆成地址 / 端口两格之后，拼回来的样子要对：
+    /// 地址空 = 不填（跟随系统），端口不是数字就只给地址。
+    #[test]
+    fn joins_the_proxy_host_and_port() {
+        let mut config = Config::default();
+        assert!(!config.update_proxy_enabled, "代理默认关着");
+        assert_eq!(config.proxy_address(), "");
+        config.update_proxy_enabled = true;
+        config.update_proxy_host = " 127.0.0.1 ".to_string();
+        assert_eq!(config.proxy_address(), "127.0.0.1", "没填端口就只给地址");
+        config.update_proxy_port = "7890".to_string();
+        assert_eq!(config.proxy_address(), "127.0.0.1:7890");
+        // 0 和乱填的端口都当作没填：WinHTTP 拿到 `host:0` 只会报连不上。
+        config.update_proxy_port = "0".to_string();
+        assert_eq!(config.proxy_address(), "127.0.0.1");
+        config.update_proxy_port = "abc".to_string();
+        assert_eq!(config.proxy_address(), "127.0.0.1");
+        // 地址空时端口再对也不算 —— 不能凭空连一个「没地址的代理」。
+        config.update_proxy_host = "   ".to_string();
+        config.update_proxy_port = "7890".to_string();
+        assert_eq!(config.proxy_address(), "");
+        // 开关关着时，填好的地址也不生效（改配置不该顺带开始走代理）。
+        config.update_proxy_enabled = false;
+        config.update_proxy_host = "127.0.0.1".to_string();
+        assert_eq!(config.proxy_address(), "");
+        config.update_proxy_enabled = true;
+        assert_eq!(config.proxy_address(), "127.0.0.1:7890");
+    }
 
     /// 滚轮热区：出厂值、JSON 往返、老配置缺字段都要稳。
     #[test]
@@ -8775,25 +8940,19 @@ mod tests {
         assert!(!config.set_app_loudness(game, None));
     }
 
-    /// `smoothness` 照 TomSteady 的默认值 8（INI 里的 `stepping`）；
-    /// `level` 反过来取满档 100（插件默认 75，但压着上限听不出均衡在干活）。
+    /// `smoothness` 照 PotPlayer `CAudioNormalizer` 的 `+16` 默认值 8；
+    /// `level` 取满档 100（原实现默认 75，但压着上限听不出均衡在干活）。
     #[test]
-    fn loudness_defaults_match_tomsteady() {
+    fn loudness_defaults_match_potplayer() {
         let loudness = LoudnessConfig::default();
         assert!(!loudness.enabled);
         assert_eq!(loudness.level, 100);
         assert_eq!(loudness.smoothness, 8);
 
-        // 100% 目标被削顶线钳到 90.6%；一格 = 1/2^8 = 1/256（插件把 stepping
-        // 当定点小数位数用）。
+        // 100% 目标被削顶线钳到 90.6%。
         assert!((loudness.target() - LoudnessConfig::CLIP_LEVEL * 0.99).abs() < 1e-6);
-        assert!((loudness.step() - 1.0 / 256.0).abs() < 1e-9);
 
-        // 一拍 15ms 合不到一块（一块 26ms），引擎得攒两拍才决策一次。
-        assert!((loudness.blocks_per_tick() - 15.0 / 26.0).abs() < 1e-6);
-        assert!(loudness.blocks_per_tick() < 1.0);
-
-        // 防削顶线是插件里的 30000/32768，不是 1.0。
+        // 防削顶线是原实现里的 30000/32768，不是 1.0。
         assert!((LoudnessConfig::CLIP_LEVEL - 0.91552734).abs() < 1e-6);
         assert!(LoudnessConfig::CLIP_LEVEL < 1.0);
     }
@@ -8806,9 +8965,8 @@ mod tests {
             smoothness: 0,
             ..LoudnessConfig::default()
         };
-        // level 0 也留 1%，否则等于「不放大」；步长最粗到 50%（一块走半程）。
+        // level 0 也留 1%，否则等于「不放大」。
         assert!((zero.target() - 0.01).abs() < 1e-6);
-        assert!((zero.step() - 0.5).abs() < 1e-6);
 
         let huge = LoudnessConfig {
             level: 300,
@@ -8817,11 +8975,6 @@ mod tests {
         };
         // 目标高不过防削顶线：level 100 实际落在 90.6%（见 `target()` 的说明）。
         assert!((huge.target() - LoudnessConfig::CLIP_LEVEL * 0.99).abs() < 1e-6);
-        assert!((huge.step() - 1.0 / 1024.0).abs() < 1e-9);
-
-        // 步长必须是正的，不然 `gain.max(step)` 之后增益会卡在 0。
-        assert!(zero.step() > 0.0);
-        assert!(huge.step() > 0.0);
     }
 
     /// 设备图标：按 id 存、幂等、传空 = 回到跟随设备类型。
@@ -8965,6 +9118,8 @@ mod tests {
                 "legacy-playback",
                 "legacy-recording",
                 "separator",
+                // rev 78 加的，「重启」上面一格。
+                "about",
                 "restart",
                 "settings",
                 "quit",
@@ -9316,14 +9471,15 @@ mod tests {
         let folder2_index = menu.root.iter().position(|n| n.id == "folder:2").unwrap();
         menu.move_node((Some(folder2_index), 0), None, usize::MAX);
         assert_eq!(menu.root.last().map(|n| n.id.as_str()), Some("settings"));
-        // 条目总数不变：15 个根条目（11 个动作 + 4 条分隔线）+ 2 个子菜单。
+        // 条目总数不变：默认那几个根条目 + 2 个子菜单（不写死数字，默认布局加一项这里跟着走）。
+        let base = TrayMenuConfig::default().root.len();
         let total = menu.root.len()
             + menu
                 .root
                 .iter()
                 .map(|node| node.children.len())
                 .sum::<usize>();
-        assert_eq!(total, 17);
+        assert_eq!(total, base + 2);
     }
 
     /// 拖动换位：同一容器里上下挪，下标按「搬之前」的那一行算。
@@ -10591,7 +10747,10 @@ mod tests {
         assert_eq!(DisplayNameMode::from_index(99), DisplayNameMode::Number);
     }
 
-    /// 页脚默认就是老样子：左边 WiFi / 蓝牙、右边响度均衡 / 音量合成器 / 设置 / 置顶。
+    /// 页脚默认就是老样子：左边 WiFi / 蓝牙 / 移动热点、
+    /// 右边响度均衡 / 音量合成器 / 设置 / 置顶。
+    ///
+    /// 热点排在蓝牙后面（就在它旁边），但**不自动开启**：状态跟系统走，点了才开。
     #[test]
     fn footer_default_matches_the_old_row() {
         let footer = FooterConfig::default();
@@ -10607,9 +10766,21 @@ mod tests {
             .filter(|item| !item.side.is_left())
             .map(|item| item.id.as_str())
             .collect();
-        assert_eq!(left, ["wifi", "bluetooth"]);
+        assert_eq!(left, ["wifi", "bluetooth", "hotspot"]);
         assert_eq!(right, ["loudness", "mixer", "settings", "pin"]);
         assert!(footer.items.iter().all(|item| item.visible));
+    }
+
+    /// 老配置（没有 hotspot 这一条）补完之后，它就排在蓝牙后面。
+    #[test]
+    fn footer_adds_hotspot_next_to_bluetooth() {
+        let mut footer: FooterConfig =
+            serde_json::from_str("{\"items\":[{\"id\":\"wifi\",\"visible\":true,\"side\":\"Left\"}]}")
+                .unwrap();
+        assert!(footer.ensure_all());
+        assert!(footer.is_visible("hotspot"));
+        let ids: Vec<&str> = footer.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(&ids[..3], ["wifi", "bluetooth", "hotspot"]);
     }
 
     /// 组内换序：插到谁前面就是谁前面，拖回原处不算改动。
@@ -10639,7 +10810,7 @@ mod tests {
             .filter(|item| item.side.is_left())
             .map(|item| item.id.clone())
             .collect();
-        assert_eq!(left, ["wifi", "bluetooth"]);
+        assert_eq!(left, ["wifi", "bluetooth", "hotspot"]);
     }
 
     /// 跨组搬家：`None` = 放到那一组的末尾。
@@ -10664,12 +10835,15 @@ mod tests {
         };
         // 设置拖到左边那组的末尾。
         assert!(footer.place("settings", FooterSide::Left, None, false));
-        assert_eq!(left(&footer), ["wifi", "bluetooth", "settings"]);
+        assert_eq!(
+            left(&footer),
+            ["wifi", "bluetooth", "hotspot", "settings"]
+        );
         assert_eq!(right(&footer), ["loudness", "mixer", "pin"]);
 
         // 蓝牙拖到右边那组的**最前面**。
         assert!(footer.place("bluetooth", FooterSide::Right, Some("loudness"), false));
-        assert_eq!(left(&footer), ["wifi", "settings"]);
+        assert_eq!(left(&footer), ["wifi", "hotspot", "settings"]);
         assert_eq!(
             right(&footer),
             ["bluetooth", "loudness", "mixer", "pin"]
@@ -10711,6 +10885,22 @@ mod tests {
         assert!(!partial.footer.is_visible("pin"));
         // 再跑一次没有变化（幂等）。
         assert!(!partial.footer.ensure_all());
+    }
+
+    /// 页脚文字已经整块删掉了（0.99.6）：老配置里存着的 `labels`
+    /// 不能把解析带崩 —— serde 忽略不认识的键，读进来照常能补全、能存回去。
+    #[test]
+    fn footer_ignores_removed_labels_field() {
+        let old: Config =
+            serde_json::from_str("{\"config_rev\":78,\"footer\":{\"labels\":false}}").unwrap();
+        assert_eq!(old.footer.items.len(), FOOTER_ITEMS.len());
+        assert_eq!(old.footer.icon_size, DEFAULT_FOOTER_ICON_SIZE);
+
+        // 存回去不再带那个键，老配置里的值随之消失（功能都删了，留着没意义）。
+        let json = serde_json::to_string(&old.footer).unwrap();
+        assert!(!json.contains("labels"), "存盘不该再写 labels：{json}");
+        let back: FooterConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.items.len(), FOOTER_ITEMS.len());
     }
 
     /// 认不出来的 id（手改过配置 / 从新版降级）留着不删，渲染时跳过。
@@ -10787,6 +10977,50 @@ mod tests {
         .unwrap();
         let config = ConfigStore::load(off).get().clone();
         assert!(!config.hotkey_swallow_raw, "用户自己关的要尊重");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// rev 78：老配置的右键菜单里补上「关于」，露着、并在「重启」上面。
+    #[test]
+    fn rev78_adds_about_above_restart() {
+        let dir = std::env::temp_dir().join(format!("bolume-rev78-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // rev 77 那版的菜单树：有重启，没有关于。
+        let old = dir.join("old.json");
+        std::fs::write(
+            &old,
+            r#"{"config_rev": 77, "tray_menu": {"root": [
+                {"id": "toggle"}, {"id": "restart"}, {"id": "settings"}, {"id": "quit"}
+            ]}}"#,
+        )
+        .unwrap();
+        let config = ConfigStore::load(old).get().clone();
+        let ids: Vec<&str> = config
+            .tray_menu
+            .root
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["toggle", "about", "restart", "settings", "quit"]);
+        let about = config
+            .tray_menu
+            .root
+            .iter()
+            .find(|node| node.id == "about")
+            .unwrap();
+        assert!(about.visible, "关于是入口，补进来要露着");
+
+        // 用户在新版里自己眼睛关掉，读回来要还是关的（迁移只按 rev 走一次）。
+        let off = dir.join("off.json");
+        std::fs::write(
+            &off,
+            r#"{"config_rev": 78, "tray_menu": {"root": [{"id": "about", "visible": false}]}}"#,
+        )
+        .unwrap();
+        let config = ConfigStore::load(off).get().clone();
+        assert!(!config.tray_menu.root[0].visible, "用户自己关的要尊重");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

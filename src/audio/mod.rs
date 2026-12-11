@@ -7,6 +7,7 @@ pub mod com;
 pub mod engine;
 pub mod icons;
 pub mod model;
+pub mod normalizer;
 pub mod policy;
 
 pub use engine::{AudioCommand, AudioEngine, AudioEvent};

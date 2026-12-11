@@ -236,6 +236,13 @@ fn hdr_changed(entries: &[Entry]) -> bool {
 pub enum DisplayCommand {
     /// 重新枚举显示器并读一遍亮度（面板弹出时调一次：显示器自己的按钮也可能改过）。
     Refresh,
+    /// 只把每台的亮度**重读一遍**，不重新枚举（面板开着期间定时对一次）。
+    ///
+    /// 显示器硬件按键、别的软件（游戏、显卡面板、笔记本厂商工具）改亮度都
+    /// **不会通知任何窗口**，我们只能自己去问。`Refresh` 那个太重 —— 它要重新
+    /// `EnumDisplayMonitors` + `GetPhysicalMonitorsFromHMONITOR`（十毫秒级，还会
+    /// 把所有句柄换掉），开着面板每两秒来一次不值当。这里只在已有句柄上重读。
+    Reread,
     /// 把某台显示器的亮度设成百分比（0..=100）。
     SetBrightness {
         key: String,
@@ -410,6 +417,13 @@ fn scale_max(max: u32) -> u32 {
 const RETRY_FIRST: Duration = Duration::from_millis(700);
 const RETRY_CAP: Duration = Duration::from_millis(20_000);
 
+/// **一台都没枚举到**时隔多久重扫一遍：2s 起、每次翻倍、最多 30s。
+///
+/// 和上面那档分开是因为代价不一样：补读只碰已经拿到的句柄，重扫要重新走一遍
+/// `EnumDisplayMonitors` + `GetPhysicalMonitorsFromHMONITOR`。
+const RESCAN_FIRST: Duration = Duration::from_secs(2);
+const RESCAN_CAP: Duration = Duration::from_secs(30);
+
 /// 两次 DDC/CI 往返之间要喘口气。
 ///
 /// 实测（ROG XG279Q，DisplayPort）：连着发的读里有四分之一左右会报
@@ -437,10 +451,43 @@ fn next_retry(entries: &[Entry]) -> Option<Instant> {
         .map(|misses| Instant::now() + retry_delay(misses))
 }
 
+/// 一台都调不动：列表是空的，**或者**扫到了却一条亮度都读不出来。
+///
+/// 后一种是开机那阵子的常见形态 —— 枚举时显示器还没醒，拿到手的 DDC 句柄等于
+/// 死的，之后对着这批句柄补读到天荒地老也读不出东西（显示器醒了也不会自己把
+/// 句柄救活）。这种时候只能重新枚举：`scan` 会重新拿句柄、重新对号。
+fn all_blind(entries: &[Entry]) -> bool {
+    entries.iter().all(|entry| !entry.readable)
+}
+
+/// 第 `misses` 次**一台都没扫到**之后，隔多久重扫。
+fn rescan_delay(misses: u32) -> Duration {
+    let mut delay = RESCAN_FIRST;
+    for _ in 1..misses {
+        delay = (delay * 2).min(RESCAN_CAP);
+    }
+    delay.min(RESCAN_CAP)
+}
+
 /// 补读那几台读不到的。
 fn retry_unreadable(entries: &mut [Entry]) {
     let mut first = true;
     for entry in entries.iter_mut().filter(|entry| !entry.readable) {
+        if !first {
+            std::thread::sleep(DDC_GAP);
+        }
+        first = false;
+        entry.reread();
+    }
+}
+
+/// 把**读得通**的那几台亮度重读一遍（定时对表用，不碰读不通的那些）。
+///
+/// 读不通的留给 `retry_unreadable` 按自己的节奏补，别混在一起 —— 一台不通的屏
+/// 每次重读都要白等一整套超时，面板开着时两秒一轮会把别的屏也拖慢。
+fn reread_readable(entries: &mut [Entry]) {
+    let mut first = true;
+    for entry in entries.iter_mut().filter(|entry| entry.readable) {
         if !first {
             std::thread::sleep(DDC_GAP);
         }
@@ -478,6 +525,8 @@ fn merge_pending(
                 }
             }
             DisplayCommand::Refresh => refresh = true,
+            // 攒在队列里的重读没有意义：这一轮写完本来就会把真实值 emit 一遍。
+            DisplayCommand::Reread => {}
             DisplayCommand::Shutdown => return None,
         }
     }
@@ -488,6 +537,10 @@ fn run_worker(commands: Receiver<DisplayCommand>, events: async_channel::Sender<
     let mut entries: Vec<Entry> = Vec::new();
     // 排着一次补读；`None` = 所有显示器都读得通，不用补。
     let mut retry_at: Option<Instant> = None;
+    // 连着几次**一台都没扫到**：开机那阵子 `scan` 可能什么都给不出来（显卡刚上电、
+    // 显示器还在打盹、DDC/CI 那条 I2C 还没醒），这时候没有 entry 就没有补读，
+    // 之后会一直空着 —— 用户看到的就是「刚开机的面板里没有亮度条，重启程序才有」。
+    let mut empty_misses: u32 = 0;
     let mut hdr_at = Instant::now() + HDR_POLL;
 
     loop {
@@ -513,19 +566,61 @@ fn run_worker(commands: Receiver<DisplayCommand>, events: async_channel::Sender<
             None => {
                 let now = Instant::now();
                 if retry_at.is_some_and(|at| at <= now) {
-                    retry_unreadable(&mut entries);
-                    emit(&events, &entries);
+                    if all_blind(&entries) {
+                        // 一台都读不出来：重扫（空列表没有句柄可补；有句柄但全读
+                        // 不出，那批句柄多半已经死了，见 `all_blind`）。
+                        entries = scan(&events);
+                        empty_misses = if all_blind(&entries) {
+                            empty_misses.saturating_add(1)
+                        } else {
+                            0
+                        };
+                        if crate::platform::hotkey::trace_enabled() {
+                            let readable = entries.iter().filter(|e| e.readable).count();
+                            crate::platform::hotkey::trace(&format!(
+                                "亮度重扫：{} 通道 / {} 条读得出（第 {empty_misses} 次空扫）",
+                                entries.len(),
+                                readable
+                            ));
+                        }
+                    } else {
+                        retry_unreadable(&mut entries);
+                        emit(&events, &entries);
+                    }
                 }
                 if now >= hdr_at {
                     hdr_at = now + HDR_POLL;
                     if hdr_changed(&entries) {
                         entries = scan(&events);
+                        empty_misses = 0;
                     }
                 }
             }
             Some(DisplayCommand::Shutdown) => return,
             Some(DisplayCommand::Refresh) => {
                 entries = scan(&events);
+                empty_misses = 0;
+            }
+            // 面板开着期间的定时对表：外部（显示器按键 / 别的软件）改过亮度，
+            // 这里重读一遍，变了就 `emit` 出去。
+            Some(DisplayCommand::Reread) => {
+                if all_blind(&entries) {
+                    // 一条都读不通：说明句柄已经废了（换线 / 显示器刚醒），
+                    // 重读没意义，老老实实重扫一次。
+                    entries = scan(&events);
+                    empty_misses = 0;
+                } else {
+                    reread_readable(&mut entries);
+                    if crate::platform::hotkey::trace_enabled() {
+                        let line = entries
+                            .iter()
+                            .map(|entry| format!("{}={}/{}", entry.key, entry.raw, entry.max))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        crate::platform::hotkey::trace(&format!("Reread -> {line}"));
+                    }
+                    emit(&events, &entries);
+                }
             }
             Some(DisplayCommand::SetBrightness { key, value }) => {
                 // 写之前先并一次：连按快捷键时队列里会压着好几档，一次 DDC 写要
@@ -558,11 +653,17 @@ fn run_worker(commands: Receiver<DisplayCommand>, events: async_channel::Sender<
                 }
                 if refresh_after {
                     entries = scan(&events);
+                    empty_misses = 0;
                 }
             }
         }
 
-        retry_at = next_retry(&entries);
+        retry_at = if all_blind(&entries) {
+            // 空着也排一次：开机早期扫不到东西非常常见，不能就这么收手。
+            Some(Instant::now() + rescan_delay(empty_misses))
+        } else {
+            next_retry(&entries)
+        };
     }
 }
 
@@ -990,8 +1091,8 @@ fn emit(events: &async_channel::Sender<DisplayEvent>, entries: &[Entry]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DisplayCommand, RETRY_CAP, RETRY_FIRST, display_name, is_internal_panel, merge_pending,
-        percent_of, raw_of, retry_delay,
+        DisplayCommand, RESCAN_CAP, RESCAN_FIRST, RETRY_CAP, RETRY_FIRST, display_name,
+        is_internal_panel, merge_pending, percent_of, raw_of, rescan_delay, retry_delay,
     };
     use std::sync::mpsc::channel;
 
@@ -1160,5 +1261,21 @@ mod tests {
             assert!(delay <= RETRY_CAP, "第 {misses} 次退避超上限了：{delay:?}");
         }
         assert_eq!(retry_delay(u32::MAX), RETRY_CAP);
+    }
+
+    /// 一台都扫不到时的重扫间隔：2s 起、翻倍、封顶 —— 开机那阵子扫不到东西
+    /// 不能就此收手，那正是「刚开机面板里没有亮度条」的来源。
+    #[test]
+    fn empty_scan_waits_grow_then_cap() {
+        assert_eq!(rescan_delay(0), RESCAN_FIRST);
+        assert_eq!(rescan_delay(1), RESCAN_FIRST);
+        assert_eq!(rescan_delay(2), RESCAN_FIRST * 2);
+        assert_eq!(rescan_delay(3), RESCAN_FIRST * 4);
+        for misses in 4..64 {
+            let delay = rescan_delay(misses);
+            assert!(delay >= RESCAN_FIRST * 4, "第 {misses} 次重扫太密：{delay:?}");
+            assert!(delay <= RESCAN_CAP, "第 {misses} 次重扫超上限：{delay:?}");
+        }
+        assert_eq!(rescan_delay(u32::MAX), RESCAN_CAP);
     }
 }

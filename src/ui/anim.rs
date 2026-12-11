@@ -37,6 +37,83 @@ pub fn entrance_easing(progress: f32) -> f32 {
     1.0
 }
 
+/// 页脚横向滚动的位移曲线：缓出 + 撞到头那一下的「鼓包」。
+///
+/// `offset(t) = from + (to - from)·ease_out(t) + bulge·sin(πt)`
+///
+/// `sin(πt)` 在两端都是 0，所以起点接上一次停的地方、终点精确落在 `to`；
+/// 中间那股「多滚了一点、再被拽回来」就是滚到头的弹性手感（`bulge` 为负就往另一边鼓）。
+/// `bulge` 传 0 就是纯缓出滚动。
+pub fn scroll_offset(from: f32, to: f32, bulge: f32, progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    from + (to - from) * eased + bulge * (std::f32::consts::PI * t).sin()
+}
+
+/// 「按一下弹一下」：返回相对尺寸（`1.0` = 原尺寸），`progress` 是动画进度 0..=1。
+///
+/// 三段，照着「按下去 → 弹起来 → 收住」的手感走：
+///
+/// | 进度 | 尺寸 | 说明 |
+/// | --- | --- | --- |
+/// | 0 → 0.18 | `1 → 1 - amp/2` | 手指压下去，快起慢收（缓出） |
+/// | 0.18 → 0.62 | `1 - amp/2 → 1 + amp` | 松手回弹，一口气冲到最高点 |
+/// | 0.62 → 1 | `1 + amp → 1` | 落回原位，尾巴减速，不再二次过冲 |
+///
+/// 之前那版是单段 `sin(2πt)·e^(-2.2t)`：起手第一帧就是「往上顶」，看着像
+/// 「弹」不像「按」，而且最高点只到 1.09 倍、回落还会掉到 1.0 以下 —— 在 46px
+/// 的图标上总共 4px 的变化，眼睛基本看不出弹过。
+/// 现在先压 8%、再弹 16%，首尾依然精确落在 `1.0`，动画换 id 重播也不跳。
+///
+/// 只给设置页那个「关于」图标用：它是纯视觉的反馈，不参与面板 / 卡片那套入场曲线
+/// （那套在 [`entrance_easing`] / [`SystemMotion`] 里，别混着改）。
+pub fn press_bounce(progress: f32, amplitude: f32) -> f32 {
+    /// 压到底、弹到顶各自占多少进度。
+    const PRESS_END: f32 = 0.18;
+    const PEAK_END: f32 = 0.62;
+
+    let t = progress.clamp(0.0, 1.0);
+    let amplitude = if amplitude.is_finite() {
+        amplitude.max(0.0)
+    } else {
+        0.0
+    };
+    // 首尾必须精确是 1.0：换 id 重播时图形不能「跳一下」。
+    if t <= 0.0 || t >= 1.0 || amplitude <= 0.0 {
+        return 1.0;
+    }
+
+    let pressed = 1.0 - amplitude * 0.5;
+    let peak = 1.0 + amplitude;
+
+    if t < PRESS_END {
+        pressed + (1.0 - pressed) * (1.0 - ease_out_cubic(t / PRESS_END))
+    } else if t < PEAK_END {
+        let k = ease_out_cubic((t - PRESS_END) / (PEAK_END - PRESS_END));
+        pressed + (peak - pressed) * k
+    } else {
+        let k = ease_in_out_cubic((t - PEAK_END) / (1.0 - PEAK_END));
+        peak + (1.0 - peak) * k
+    }
+}
+
+/// 三次缓出：开头快、结尾慢（手按下去被挡住的那种收势）。
+fn ease_out_cubic(progress: f32) -> f32 {
+    let remaining = 1.0 - progress.clamp(0.0, 1.0);
+    1.0 - remaining * remaining * remaining
+}
+
+/// 三次缓入缓出：两头慢、中间快（落回原位时用来减速）。
+fn ease_in_out_cubic(progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        let remaining = -2.0 * t + 2.0;
+        1.0 - remaining * remaining * remaining / 2.0
+    }
+}
+
 /// 这一轮弹出 / 收起走哪套动画、从多远的地方起步。
 ///
 /// **逐帧推进不在这里**：三档一律交给 `platform::run_slide`（独立线程 + `DwmFlush`
@@ -325,6 +402,53 @@ mod tests {
         let (offset, alpha) = m.exit(m.exit_ms);
         assert!(offset > 300.0, "走完应该滑到屏幕外（{offset}）");
         assert!(alpha <= 0.01, "自己算的淡出也得收干净（{alpha}）");
+    }
+
+    #[test]
+    fn scroll_offset_lands_exactly_and_bulges_at_the_edge() {
+        use super::scroll_offset;
+        // 两端都要精确：起点接上一段、终点不留半像素。
+        assert!((scroll_offset(10.0, 60.0, 0.0, 0.0) - 10.0).abs() < 1e-5);
+        assert!((scroll_offset(10.0, 60.0, 0.0, 1.0) - 60.0).abs() < 1e-5);
+        // 纯缓出：中段必须已经走过一半以上（不然看着像匀速）。
+        let mid = scroll_offset(0.0, 100.0, 0.0, 0.5);
+        assert!(mid > 50.0 && mid < 100.0, "缓出中段 {mid}");
+
+        // 撞到头的鼓包：中途越过终点，最后仍然精确落回终点。
+        let peak = (1..100)
+            .map(|step| scroll_offset(0.0, 100.0, 12.0, step as f32 / 100.0))
+            .fold(0.0f32, f32::max);
+        assert!(peak > 100.0, "应该往终点外鼓出去（{peak}）");
+        assert!((scroll_offset(0.0, 100.0, 12.0, 1.0) - 100.0).abs() < 1e-4);
+        // 负方向同理（往另一边撞）。
+        let low = (1..100)
+            .map(|step| scroll_offset(0.0, 0.0, -12.0, step as f32 / 100.0))
+            .fold(0.0f32, f32::min);
+        assert!(low < -8.0, "反方向也要鼓（{low}）");
+    }
+
+    #[test]
+    fn press_bounce_starts_and_ends_at_rest() {
+        use super::press_bounce;
+        // 首尾都必须正好是原尺寸：动画换 id 重放时不能看见「跳一下」。
+        assert!((press_bounce(0.0, 0.15) - 1.0).abs() < 1e-6);
+        assert!((press_bounce(1.0, 0.15) - 1.0).abs() < 1e-6);
+        // 先压下去 —— 这一下「按」是手感的关键，缺了就只是「弹一下」。
+        let lowest = (0..100)
+            .map(|step| press_bounce(step as f32 / 100.0, 0.15))
+            .fold(2.0f32, f32::min);
+        assert!(lowest < 0.95, "按下深度不够（{lowest}）");
+        assert!(lowest > 0.90, "按太狠了（{lowest}）");
+        // 再弹到顶，幅度要够看得见（46px 时代只到 1.09，眼睛看不见）。
+        let peak = (0..100)
+            .map(|step| press_bounce(step as f32 / 100.0, 0.15))
+            .fold(0.0f32, f32::max);
+        assert!(peak > 1.12 && peak < 1.20, "最高点 {peak} 不在手感区间");
+        // 幅度是可调的：要求越大弹得越高。
+        assert!(press_bounce(0.4, 0.3) > press_bounce(0.4, 0.1));
+        // 0 幅度 / NaN 一律当「不动」，别让一个坏参数把图标缩成 0。
+        assert_eq!(press_bounce(0.5, 0.0), 1.0);
+        assert_eq!(press_bounce(0.5, f32::NAN), 1.0);
     }
 
     #[test]

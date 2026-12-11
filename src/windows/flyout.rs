@@ -48,6 +48,19 @@ const SOUNDING_PEAK: f32 = 0.012;
 /// 每次读都要起一个线程枚举一遍 `Radio::GetRadiosAsync`。
 const RADIO_POLL_MS: u64 = 1200;
 
+/// 每几轮 `RADIO_POLL_MS` 对一次「连着谁 / 挂了哪些设备」（约 9.6 秒）。
+///
+/// 开关状态很轻，连接信息要枚举网络配置 + 蓝牙设备，慢得多；而且 Wi-Fi 换台、
+/// 蓝牙设备插拔都不是秒级的事，这个节奏足够。
+const LINK_POLL_TICKS: u32 = 8;
+
+/// 每几轮 `RADIO_POLL_MS` 重读一次亮度（约 2.4 秒）。
+///
+/// 显示器自己的按键、显卡面板、笔记本厂商工具改亮度时**不给任何窗口发消息**，
+/// 只能定时问。一次 DDC 读几十毫秒，两秒多一轮既不拖界面也够跟手；只在面板
+/// 开着期间跑（这个循环本来就跟着 `visible` 起停）。
+const BRIGHTNESS_POLL_TICKS: u32 = 2;
+
 /// 竖向排版（一路一条推子，像调音台）的尺寸。
 ///
 /// 列宽压得很窄：只放图标、一条竖推子和一个百分比。名字默认不写
@@ -78,6 +91,88 @@ pub fn panel_scale(cfg: &Config) -> f32 {
     };
     (size / crate::config::PANEL_BASE_FONT_SIZE).clamp(0.3, 8.0)
 }
+
+/// 页脚那一排的尺寸。
+///
+/// 图标大小跟 `footer.icon_size` 走，按钮自己撑到放得下：36 高的页脚里
+/// 按钮最高 30（上下各留 3），所以图标上限压在 22。
+/// 双按钮（WiFi / 蓝牙 / 热点）的左半宽、分隔线、展开箭头都跟着同一比例长。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FooterMetrics {
+    /// 图标边长（逻辑像素）。
+    pub icon: f32,
+    /// 纯图标按钮的边长，也是带文字按钮的高度。
+    pub button: f32,
+    /// 双按钮右半那个展开箭头的边长。
+    pub chevron: f32,
+}
+
+impl FooterMetrics {
+    pub fn of(cfg: &Config) -> Self {
+        // 竖排面板的页脚只有一列宽（约 110），四颗按钮本来就刚好铺满：
+        // 这里不给放大，否则会把按钮挤出去。横排才跟随配置。
+        let icon = if cfg.panel_layout.is_vertical() {
+            crate::config::DEFAULT_FOOTER_ICON_SIZE as f32
+        } else {
+            cfg.footer.icon_size()
+        };
+        // 图标四周各留 4px；最小 22 保住老尺寸（13 + 8 = 21 → 22）一个像素都不变。
+        let button = (icon + 8.0).max(22.0).min(30.0);
+        // 13 时正好 11，和以前写死的箭头一样大。
+        let chevron = (icon * 11.0 / 13.0).round().clamp(9.0, 18.0);
+        Self {
+            icon,
+            button,
+            chevron,
+        }
+    }
+
+    /// 双按钮右半（展开箭头）那一格的宽度。
+    pub fn expand_width(&self) -> f32 {
+        (16.0 + (self.icon - 13.0)).max(14.0).round()
+    }
+
+    /// 某个页脚图标实际画多大。
+    ///
+    /// 图标都按同一个边长画，但 SVG 里墨迹占画布的比例差得很远（见 [`FOOTER_ICON_INK`]）：
+    /// 蓝牙 / 置顶画到了 90%，wifi 只有 59%，同一个 13 看着就一个胖一个瘦。
+    /// 这里按墨迹长边把每颗的绘制尺寸反过来补一下，视觉上才是「一样大」。
+    ///
+    /// 上限压到 `button - 6`：放大后的图标也得在按钮里留点边，不能顶到框上。
+    pub fn draw_size(&self, name: &str) -> f32 {
+        let scale = FOOTER_ICON_INK
+            .iter()
+            .find(|(icon, _)| *icon == name)
+            .map(|(_, ink)| FOOTER_ICON_TARGET / ink)
+            .unwrap_or(1.0);
+        (self.icon * scale)
+            .min(self.button - 4.0)
+            .max(9.0)
+    }
+}
+
+/// 页脚图标的墨迹（不透明部分的外接框长边）占画布多少 —— 由 `--probe-icons` 量出来。
+///
+/// 只列页脚上出现的那些。数字变了（换图标）就重跑一次探针。
+const FOOTER_ICON_INK: &[(&str, f32)] = &[
+    ("wifi", 0.656),
+    ("bluetooth", 0.906),
+    ("hotspot", 0.766),
+    ("levels", 0.656),
+    ("adjustments", 0.750),
+    ("settings", 0.844),
+    ("pin", 0.906),
+];
+
+/// 视觉归一的目标：让每颗图标的墨迹长边都占画布的这么多。
+///
+/// 取的是上面这组数的中位数（76.6%）—— 微调时不至于让一批图标集体变大变小。
+const FOOTER_ICON_TARGET: f32 = 0.766;
+
+/// 页脚左右各留多少内边距。`footer()` 和「放不放得下」的计算共用这一个数。
+const FOOTER_PAD_X: f32 = 14.0;
+/// 页脚里两个按钮之间的缝。
+const FOOTER_GAP: f32 = 2.0;
 
 /// 面板里一行应用的高度（逻辑像素）。
 ///
@@ -630,6 +725,37 @@ fn pump_content_slide(cx: &mut Context<Flyout>, window: &Window, slide: ContentS
     .detach();
 }
 
+/// 页脚横向滚动的动画状态。
+///
+/// 页脚不是一个原生滚动容器：滚轮来了自己算目标偏移，再用一条 240ms 的缓出曲线
+/// 追过去；撞到两头时那一下「鼓出去再回来」由 [`anim::scroll_offset`] 给。
+///
+/// 全用 `Cell` 是因为渲染的动画闭包里要读、而回调拿不到 `&mut self`；
+/// 这些值只影响绘制，不参与布局，改它们不会触发重排。
+#[derive(Default)]
+struct FooterScroll {
+    /// 内容比可视区宽出多少（两个 canvas 量出来的），滚轮的上限就是它。
+    max: Cell<f32>,
+    /// 这一段的起点 / 终点（逻辑像素，正 = 内容往左移）。
+    from: Cell<f32>,
+    to: Cell<f32>,
+    /// 撞到头那一下往外鼓多少（带方向：滚过头是正、往回顶是负）。
+    bulge: Cell<f32>,
+    /// 重放计数：写进动画的 `ElementId`，一变动画就从头播。
+    seq: Cell<u32>,
+}
+
+impl FooterScroll {
+    /// 面板每次弹出都回到最左边：上次看到哪儿不该影响这一次。
+    fn reset(&self) {
+        self.max.set(0.0);
+        self.from.set(0.0);
+        self.to.set(0.0);
+        self.bulge.set(0.0);
+        self.seq.set(0);
+    }
+}
+
 pub struct Flyout {
     pub snapshot: Snapshot,
     pub config: Rc<RefCell<ConfigStore>>,
@@ -725,6 +851,8 @@ pub struct Flyout {
     /// 任务栏贴在哪条边：面板贴同一条边，并从那一侧向屏幕内展开。
     edge: crate::windows::platform::TaskbarEdge,
     visible: bool,
+    /// 页脚横向滚动的状态（图标调大后一行装不下时用）。
+    footer_scroll: Rc<FooterScroll>,
     /// 应用列表的滚动句柄：滚轮要根据它算光标落在第几行。
     apps_scroll: gpui::ScrollHandle,
     /// 上一次处理滚轮的时刻：`on_scroll_wheel` 在 gpui 里可能被同一帧注册多份，
@@ -753,6 +881,15 @@ pub struct Flyout {
     wifi_on: Rc<Cell<Option<bool>>>,
     /// 蓝牙无线电开关状态；同上。
     bt_on: Rc<Cell<Option<bool>>>,
+    /// 移动热点状态（开没开、叫什么、连了几台）；`None` = 还没读过。
+    ///
+    /// 页脚上没有这颗按钮时不读 —— 开一次热点要动网卡和 ICS，没什么好轮询的。
+    hotspot: Rc<RefCell<Option<crate::platform::radio::Hotspot>>>,
+    /// WiFi 连着谁、蓝牙上挂了哪些设备（悬停卡片用）。`None` = 还没读过。
+    ///
+    /// 和开关状态分开读：那个 1.2 秒一轮，这个要枚举网络配置和蓝牙设备，
+    /// 慢得多，只在弹出时读一次、之后每十几秒对一次。
+    link_info: Rc<RefCell<Option<crate::platform::radio::LinkInfo>>>,
     /// 面板可见期间那个「盯系统状态」的循环的代际号。
     ///
     /// 每次弹出都 +1，旧循环下一轮发现号不对就自己退出 —— 不然反复开关面板
@@ -761,6 +898,12 @@ pub struct Flyout {
     /// 正在等 `SetStateAsync` 落地的操作数。非零时轮询先别插手，
     /// 免得把用户刚点的那一下覆盖回旧值。
     radio_busy: Rc<Cell<u32>>,
+    /// 热点那次读取还没回来。
+    ///
+    /// 读热点要 `GetInternetConnectionProfile` + 建管理器，网络在漫游 / 扫描时
+    /// 可能卡上几百毫秒。轮询不会等它，所以用这个标记挡住下一轮 —— 否则
+    /// 面板开着几分钟就会堆起一串并行线程。
+    hotspot_busy: Rc<Cell<bool>>,
     /// 融合模式下长在面板里的亮度块（`None` = 没开融合，亮度用自己的窗口）。
     ///
     /// 这是一个**子视图**：它自己那份渲染与交互（滑条、预设、手动输入、滚轮）
@@ -772,6 +915,9 @@ pub struct Flyout {
     displays: Rc<RefCell<Vec<crate::display::DisplayInfo>>>,
     /// 融合块给面板额外占的地方：(高, 宽)。没开融合就是 (0, 0)。
     brightness_room: (f32, f32),
+    /// DDC/CI 那条线程。面板每次弹出都要它重扫一遍 —— 块还没挂上时也得扫，
+    /// 否则开机自启那阵子扫空了就再没有第二次机会（见 [`Self::show_inner`]）。
+    display_engine: Rc<crate::display::DisplayEngine>,
 }
 
 /// 设备名点开的「更换播放设备」菜单（浮层，不占布局）。
@@ -810,18 +956,52 @@ const DEVICE_MENU_PAD: f32 = 4.0;
 /// 400ms 是「确实想看一眼」和「只是路过」的分界：贴着走一圈不会满屏乱闪，
 /// 真要认名字时也不至于等得发躁。
 const HOVER_TIP_DELAY: Duration = Duration::from_millis(400);
-/// 提示条左右内边距、高度（逻辑像素）。
-const HOVER_TIP_PAD: f32 = 7.0;
-const HOVER_TIP_HEIGHT: f32 = 19.0;
+/// 提示条的内边距（左右、上下分开）、标题行高、详情行高（逻辑像素）。
+///
+/// 这里比面板正文「厚」得多：卡片只有几行字，字号和行高再抠就看着像注释，
+/// 连接信息（SSID、IPv4、设备名）也容易挤成一团。上下内边距尤其不能省 ——
+/// 贴着边框的字看着就像被裁掉了一半。
+const HOVER_TIP_PAD_X: f32 = 14.0;
+const HOVER_TIP_PAD_Y: f32 = 11.0;
+const HOVER_TIP_TITLE_LINE: f32 = 22.0;
+const HOVER_TIP_LINE: f32 = 20.0;
+/// 卡片内文字：标题一行、详情若干行。
+///
+/// 比面板正文（12.5 / 11.5）大一档：这张卡片是「凑近看」的东西，
+/// 又只有几行，不放大就还是一团小字。
+const HOVER_TIP_TITLE_SIZE: f32 = 14.5;
+const HOVER_TIP_LINE_SIZE: f32 = 13.5;
+/// 定宽时多留的一点余量：量字宽和真正排版差一两个像素是常态，
+/// 少留这一点，最后一个字就会被省略号吃掉（"IPv4 192.168.50.1…"）。
+const HOVER_TIP_SLACK: f32 = 10.0;
+/// 卡片离面板边缘的最小距离。贴边看着像被裁掉，也给面板描边留出位置。
+const HOVER_TIP_MARGIN: f32 = 12.0;
 
-/// 悬停提示：鼠标停在应用图标上 400ms 后浮出来的一条完整名字。
+/// 悬停卡片的内容来源：普通提示是一行文字，无线电那张每次渲染现算。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RadioTip {
+    Wifi,
+    Bluetooth,
+    Hotspot,
+}
+
+/// 悬停提示：鼠标停够 `HOVER_TIP_DELAY` 后浮出来的小卡片。
+///
+/// 平时是一行（应用全名）；WiFi / 蓝牙那张会多出几行连接信息。
+/// **位置不存死**：`x` / `y` 只是出现那一刻的光标位置，真正画在哪儿每帧按
+/// 当前光标重算（见 `hover_tip_layout`）—— 鼠标挪一下卡片就跟着走。
 #[derive(Clone)]
 struct HoverTip {
+    /// 第一行（标题）。
     name: String,
-    /// 光标位置（窗口坐标），换算成左上角在 `hover_tip_layout` 里做。
+    /// 标题下面的补充行；空 = 老的一行式提示。
+    lines: Vec<String>,
+    /// 无线电卡片：内容每帧按最新的连接信息现算（后台读到新值就自动变）。
+    radio: Option<RadioTip>,
+    /// 出现时的光标位置（窗口坐标）。
     x: f32,
     y: f32,
-    /// 量出来的文字宽度：提示条按它定宽，短名字不会拖一条长尾巴。
+    /// 量出来的最长一行文字宽度：提示条按它定宽，短名字不会拖一条长尾巴。
     text_width: f32,
     /// 换算后实际画出来的尺寸。
     width: f32,
@@ -922,6 +1102,7 @@ impl Flyout {
         muted_override: Rc<RefCell<HashMap<String, MuteNote>>>,
         focus: gpui::FocusHandle,
         displays: Rc<RefCell<Vec<crate::display::DisplayInfo>>>,
+        display_engine: Rc<crate::display::DisplayEngine>,
     ) -> Self {
         Self {
             snapshot,
@@ -957,6 +1138,7 @@ impl Flyout {
             edge: crate::windows::platform::taskbar_edge(),
             visible: false,
             apps_scroll: gpui::ScrollHandle::new(),
+            footer_scroll: Rc::new(FooterScroll::default()),
             wheel_last_at: None,
             promoted: RefCell::new(Vec::new()),
             focus,
@@ -966,11 +1148,15 @@ impl Flyout {
             from_hotkey: false,
             wifi_on: Rc::new(Cell::new(None)),
             bt_on: Rc::new(Cell::new(None)),
+            hotspot: Rc::new(RefCell::new(None)),
+            link_info: Rc::new(RefCell::new(None)),
             radio_watch_token: Rc::new(Cell::new(0)),
             radio_busy: Rc::new(Cell::new(0)),
+            hotspot_busy: Rc::new(Cell::new(false)),
             brightness: None,
             displays,
             brightness_room: (0.0, 0.0),
+            display_engine,
         }
     }
 
@@ -1052,6 +1238,19 @@ impl Flyout {
                 cx.notify();
             }
         }
+        // 调试日志（`trace.on`）：用户报「面板里没有亮度条」时，一眼要能分出是
+        // 「一台都没调到」还是「调到了但块没挂上」—— 这两件事的处理完全不同。
+        if crate::platform::hotkey::trace_enabled() {
+            crate::platform::hotkey::trace(&format!(
+                "融合亮度块：可调 {} 台，当前{}",
+                self.display_count(),
+                if self.brightness.is_some() {
+                    "已挂"
+                } else {
+                    "未挂"
+                }
+            ));
+        }
     }
 
     /// 量一下融合块要占多少地方（横排占高、竖排占宽），多算 1px 分隔线。
@@ -1074,6 +1273,40 @@ impl Flyout {
 
     fn set_brightness_room(&mut self, height: f32, width: f32) {
         self.brightness_room = (height, width);
+    }
+
+    /// 亮度读数变了：把融合块和本面板都标脏，让刻度跟着新值重画。
+    ///
+    /// 融合块是个独立 entity（`self.brightness`），数据是共享的 `Rc<RefCell<..>>`，
+    /// 但 gpui 的绘制缓存按 entity 走 —— 不 `notify` 它就不重画。表现就是
+    /// 「显示器硬件按键 / 别的软件改了亮度，面板里那条刻度停在旧位置」。
+    pub fn notify_brightness_embed(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.brightness.clone() {
+            let _ = view.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    /// 本地预览（拖动 / 点预设那一下）到期了就交还给真实回读。
+    ///
+    /// 融合块自己不跑节拍，只能由父面板在每次收到回读事件时来催一帧；不催的话
+    /// 刻度会一直停在写入的那一刻 —— 用户报的就是「点了预设之后，用显示器按键
+    /// 改亮度，面板里的刻度再也不会跟着动」。
+    pub fn settle_brightness_embed(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.brightness.clone() else {
+            return;
+        };
+        let dropped = std::cell::Cell::new(false);
+        let _ = view.update(cx, |view, cx| {
+            let gone = view.expire_previews();
+            if gone {
+                cx.notify();
+            }
+            dropped.set(gone);
+        });
+        if dropped.get() {
+            cx.notify();
+        }
     }
 
     /// 亮度块里会画几台：和亮度面板同一份口径（调不动的屏不进面板）。
@@ -1202,6 +1435,11 @@ impl Flyout {
         self.bt_on.get().unwrap_or(false)
     }
 
+    /// 移动热点开着没有。还没读到、或者这台机器开不了热点 → 按「关」显示。
+    fn hotspot_on(&self, _cx: &mut Context<Self>) -> bool {
+        self.hotspot.borrow().as_ref().is_some_and(|info| info.on)
+    }
+
     /// 后台读一次 WiFi / 蓝牙的实际开关状态，回到 UI 线程写进字段。
     ///
     /// 用 `std::thread::spawn`（不是 gpui 的 `background_executor`）：WinRT 的
@@ -1210,18 +1448,65 @@ impl Flyout {
     ///
     /// 值没变就不 `notify`：轮询每 1.2 秒跑一次，没必要每次都重画。
     fn refresh_radios(&self, cx: &mut Context<Self>) {
-        let (tx, rx) = async_channel::unbounded::<(bool, bool)>();
+        // 页脚上没有那颗热点按钮就不读它：这条路要碰网卡和 ICS，
+        // 比读无线电状态贵得多，不该在没显示的时候白跑。
+        // 上一轮还没回来也跳过（见 `hotspot_busy` 的注释）。
+        let want_hotspot =
+            self.cfg().footer.is_visible("hotspot") && !self.hotspot_busy.get();
+        if want_hotspot {
+            self.hotspot_busy.set(true);
+        }
+        let busy = self.hotspot_busy.clone();
+        let (tx, rx) =
+            async_channel::unbounded::<(bool, bool, Option<crate::platform::radio::Hotspot>)>();
         std::thread::spawn(move || {
-            let _ = tx.try_send(crate::platform::radio::enabled_both());
+            let (wifi, bt) = crate::platform::radio::enabled_both();
+            let hotspot = want_hotspot.then(crate::platform::radio::hotspot);
+            let _ = tx.try_send((wifi, bt, hotspot));
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((wifi, bt)) = rx.recv().await {
+            // 无论读到没有，都得把这面旗子放下 —— 否则一次失败就再也不刷新了。
+            let received = rx.recv().await;
+            busy.set(false);
+            if let Ok((wifi, bt, hotspot)) = received {
                 let _ = this.update(cx, |this, cx| {
-                    let changed =
+                    let mut changed =
                         this.wifi_on.get() != Some(wifi) || this.bt_on.get() != Some(bt);
                     this.wifi_on.set(Some(wifi));
                     this.bt_on.set(Some(bt));
+                    if let Some(info) = hotspot {
+                        let mut slot = this.hotspot.borrow_mut();
+                        // 开着热点时客户端数会变，卡片跟着刷新；关着时只有开关一位。
+                        if slot.as_ref() != Some(&info) {
+                            *slot = Some(info);
+                            changed = true;
+                        }
+                    }
                     if changed {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 后台读一次「连着谁 / 挂了哪些设备」，回到 UI 线程写进缓存（悬停卡片用）。
+    ///
+    /// 和开关状态分开：这里要枚举网络配置和蓝牙设备，慢得多，不能跟着 1.2 秒
+    /// 那一轮走。面板弹出时读一次、开着期间每 `LINK_POLL_TICKS` 轮对一次。
+    fn refresh_link_info(&self, cx: &mut Context<Self>) {
+        let (tx, rx) = async_channel::unbounded::<crate::platform::radio::LinkInfo>();
+        std::thread::spawn(move || {
+            let _ = tx.try_send(crate::platform::radio::link_info());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(info) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    let changed = this.link_info.borrow().as_ref() != Some(&info);
+                    *this.link_info.borrow_mut() = Some(info);
+                    // 卡片正挂着的话，内容要跟着变（`radio_tip` 每帧现算）。
+                    if changed && this.hover_tip.borrow().is_some() {
                         cx.notify();
                     }
                 });
@@ -1241,10 +1526,12 @@ impl Flyout {
         let token = self.radio_watch_token.get().wrapping_add(1);
         self.radio_watch_token.set(token);
         cx.spawn(async move |this, cx| {
+            let mut ticks: u32 = 0;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(RADIO_POLL_MS))
                     .await;
+                ticks = ticks.wrapping_add(1);
                 let alive = this.update(cx, |this, cx| {
                     if !this.visible || this.radio_watch_token.get() != token {
                         return false;
@@ -1252,6 +1539,19 @@ impl Flyout {
                     // 正在等 SetStateAsync 落地时不插手，免得把用户刚点的覆盖回去。
                     if this.radio_busy.get() == 0 {
                         this.refresh_radios(cx);
+                    }
+                    if ticks % LINK_POLL_TICKS == 0 {
+                        this.refresh_link_info(cx);
+                    }
+                    // 亮度对表：硬件按键、别的软件改亮度都不会通知我们，只能自己问。
+                    // 面板开着期间每两轮（约 2.4 秒）重读一次，一轮 DDC 读几十毫秒。
+                    // 亮度功能关着就别问了 —— 白占 I2C，有些屏被高频读还会嗡嗡响。
+                    if ticks % BRIGHTNESS_POLL_TICKS == 0 && this.cfg().brightness.enabled {
+                        if crate::platform::hotkey::trace_enabled() {
+                            crate::platform::hotkey::trace("面板轮询：发 Reread");
+                        }
+                        this.display_engine
+                            .send(crate::display::DisplayCommand::Reread);
                     }
                     true
                 });
@@ -1299,6 +1599,37 @@ impl Flyout {
             if let Ok(ok) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     this.bt_on.set(Some(ok));
+                    this.radio_busy.set(this.radio_busy.get().saturating_sub(1));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 点热点双按钮的左半边：开 / 关移动热点。
+    ///
+    /// 和 WiFi / 蓝牙的区别是**慢**：起一个热点要配置网卡和 ICS，实测 1~4 秒。
+    /// 所以先按用户点的把图标点亮（即时反馈），落地后再按系统实际状态回写 ——
+    /// 开不起来（没有可共享的连接、驱动不支持）就自己弹回「关」。
+    fn toggle_hotspot(&mut self, cx: &mut Context<Self>) {
+        let want = !self.hotspot_on(cx);
+        if let Some(info) = self.hotspot.borrow_mut().as_mut() {
+            info.on = want;
+        }
+        cx.notify();
+        self.radio_busy.set(self.radio_busy.get() + 1);
+        let (tx, rx) = async_channel::unbounded::<bool>();
+        std::thread::spawn(move || {
+            let ok = crate::platform::radio::set_hotspot_sync(want);
+            let _ = tx.try_send(ok);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(ok) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(info) = this.hotspot.borrow_mut().as_mut() {
+                        info.on = ok;
+                    }
                     this.radio_busy.set(this.radio_busy.get().saturating_sub(1));
                     cx.notify();
                 });
@@ -2178,6 +2509,40 @@ impl Flyout {
     /// 挂 `apps-list` 这个 div 就行：元素上的监听每帧重建，数量恒定；
     /// 反过来在 `render` 里调 `window.on_mouse_event` 会往下一帧的监听表里
     /// 反复追加（同一帧 render 可能跑好几次），一格滚轮会触发好几档。
+    /// 页脚那一条的横向滚轮。
+    ///
+    /// 只在「内容确实比可视区宽」时才动 —— 默认 13px 图标一行放得下，
+    /// 滚轮在页脚上就该什么也不做（别跟面板其它滚轮抢）。
+    fn on_footer_wheel(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scroll = &self.footer_scroll;
+        let max = scroll.max.get();
+        if max <= 0.5 {
+            return;
+        }
+        // 一格滚轮按 24 像素走；触控板给的是像素，直接用。
+        let pixels = match event.delta {
+            gpui::ScrollDelta::Lines(delta) => f32::from(delta.y) * 24.0,
+            gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
+        };
+        if pixels == 0.0 || !pixels.is_finite() {
+            return;
+        }
+        // 滚轮往下 = 内容往左（和列表的直觉一致）。
+        let raw = scroll.to.get() - pixels;
+        let clamped = raw.clamp(0.0, max);
+        // 撞到头之后多滚的那一点变成「鼓包」：多滚越多鼓得越狠，最多 10px。
+        scroll.bulge.set(((raw - clamped) * 0.6).clamp(-10.0, 10.0));
+        scroll.from.set(scroll.to.get());
+        scroll.to.set(clamped);
+        scroll.seq.set(scroll.seq.get().wrapping_add(1));
+        cx.notify();
+    }
+
     fn on_apps_wheel(
         &mut self,
         event: &gpui::ScrollWheelEvent,
@@ -2230,7 +2595,11 @@ impl Flyout {
         });
         // 音量真的变了才响：到顶 / 到底那几下不该出声（和滑条那边同一个口径）。
         if (next - display).abs() > 0.0001 {
-            crate::platform::sound::step(&cfg, crate::config::VolumeGesture::AppHoverScroll);
+            crate::platform::sound::step_app(
+                &cfg,
+                crate::config::VolumeGesture::AppHoverScroll,
+                raw,
+            );
         }
         // 命中某一行就别让列表跟着滚。
         cx.stop_propagation();
@@ -2372,9 +2741,14 @@ impl Flyout {
                 volume: raw,
                 unmute,
             });
-            // 和主音量那根一样：真的变了才响。
+            // 和主音量那根一样：真的变了才响。响度跟着这个应用的新音量走 ——
+            // 拖应用滑条时听到的应该是「这个应用以后有多响」，不是设备那一声。
             if previous.map_or(true, |was| (was - value).abs() > 0.0001) {
-                crate::platform::sound::step(&drag_cfg, crate::config::VolumeGesture::AppDrag);
+                crate::platform::sound::step_app(
+                    &drag_cfg,
+                    crate::config::VolumeGesture::AppDrag,
+                    raw,
+                );
             }
         })
         .on_release(move |window, _cx| {
@@ -2627,6 +3001,36 @@ impl Flyout {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.watch_hover_tip_lines(name.to_string(), Vec::new(), None, hovered, window, cx);
+    }
+
+    /// 无线电按钮上的卡片：**只记来源**，内容留给渲染时现算。
+    ///
+    /// 悬停那一刻连接信息可能还在读；等它回来时卡片已经挂出来了，这里不存文本
+    /// 就能让卡片自己更新，不用再去重挂一次。
+    fn watch_radio_tip(
+        &mut self,
+        kind: RadioTip,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.watch_hover_tip_lines(String::new(), Vec::new(), Some(kind), hovered, window, cx);
+    }
+
+    /// 同上，但卡片除了一行标题还能带几行补充信息（WiFi / 蓝牙那张用）。
+    ///
+    /// 这里只记「出现时光标在哪」；真正画的位置每帧按当前光标重算（见 `render`
+    /// 里那次 `hover_tip_layout`），所以鼠标一挪卡片就跟着走。
+    fn watch_hover_tip_lines(
+        &mut self,
+        title: String,
+        lines: Vec<String>,
+        radio: Option<RadioTip>,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let seq = self.hover_tip_seq.get().wrapping_add(1);
         self.hover_tip_seq.set(seq);
         // 移开 / 换到另一颗图标：已经挂出来的那条立刻收掉。
@@ -2641,14 +3045,24 @@ impl Flyout {
         // 位置和宽度都要在**这一刻**取：定时器跑起来时鼠标早挪走了，
         // 而量文字宽度又必须有 window。
         let at = window.mouse_position();
-        let text_width = measure_text_width(name, window);
+        let title_width =
+            measure_text_width_sized(&title, self.fs(HOVER_TIP_TITLE_SIZE).as_f32(), window);
+        let text_width = lines.iter().fold(title_width, |widest, line| {
+            widest.max(measure_text_width_sized(
+                line,
+                self.fs(HOVER_TIP_LINE_SIZE).as_f32(),
+                window,
+            ))
+        });
         let tip = HoverTip {
-            name: name.to_string(),
+            name: title,
+            lines,
+            radio,
             x: at.x.as_f32(),
             y: at.y.as_f32(),
             text_width,
             width: 0.0,
-            height: HOVER_TIP_HEIGHT,
+            height: 0.0,
         };
         if showing {
             cx.notify();
@@ -2677,7 +3091,6 @@ impl Flyout {
                 if crate::gui::app_menu_visible(cx) {
                     return;
                 }
-                let tip = this.hover_tip_layout(tip);
                 *slot.borrow_mut() = Some(tip);
                 cx.notify();
             });
@@ -2723,52 +3136,268 @@ impl Flyout {
         }
     }
 
-    /// 把光标位置换算成提示条左上角：挂在光标下方，下面放不下就翻到上方，
+    /// WiFi / 蓝牙卡片上的文字：标题 + 若干行连接信息。
+    ///
+    /// 全部来自 `link_info` 那份缓存（弹出时读一次、之后每十几秒对一次），
+    /// 拿不到就写「正在读取…」—— 宁可空着，不拿「已关闭」冒充。
+    fn radio_tip(&self, kind: RadioTip) -> (String, Vec<String>) {
+        let zh = !self.cfg().language.is_en();
+        let info = self.link_info.borrow();
+        let mut lines: Vec<String> = Vec::new();
+        let title = match kind {
+            RadioTip::Wifi => {
+                if !self.wifi_on.get().unwrap_or(false) {
+                    lines.push(if zh { "已关闭" } else { "Turned off" }.to_string());
+                } else {
+                    match info.as_ref() {
+                        None => lines.push(
+                            if zh {
+                                "正在读取连接信息…"
+                            } else {
+                                "Reading the connection…"
+                            }
+                            .to_string(),
+                        ),
+                        Some(info) if info.wifi.connected => {
+                            if let Some(ssid) = info.wifi.ssid.as_ref() {
+                                lines.push(if zh {
+                                    format!("已连接：{ssid}")
+                                } else {
+                                    format!("Connected to {ssid}")
+                                });
+                            }
+                            if let Some(bars) = info.wifi.signal {
+                                lines.push(if zh {
+                                    format!("信号 {bars}/5")
+                                } else {
+                                    format!("Signal {bars}/5")
+                                });
+                            }
+                            if let Some(ip) = info.wifi.ipv4.as_ref() {
+                                lines.push(format!("IPv4 {ip}"));
+                            }
+                            if lines.is_empty() {
+                                lines.push(if zh { "已连接" } else { "Connected" }.to_string());
+                            }
+                        }
+                        Some(_) => lines.push(
+                            if zh {
+                                "未连接任何网络"
+                            } else {
+                                "Not connected to a network"
+                            }
+                            .to_string(),
+                        ),
+                    }
+                }
+                "WiFi".to_string()
+            }
+            RadioTip::Bluetooth => {
+                if !self.bt_on.get().unwrap_or(false) {
+                    lines.push(if zh { "已关闭" } else { "Turned off" }.to_string());
+                } else {
+                    match info.as_ref() {
+                        None => lines.push(
+                            if zh {
+                                "正在读取连接信息…"
+                            } else {
+                                "Reading the connection…"
+                            }
+                            .to_string(),
+                        ),
+                        Some(info) if !info.bt_present => lines.push(
+                            if zh {
+                                "这台电脑没有蓝牙"
+                            } else {
+                                "No Bluetooth on this PC"
+                            }
+                            .to_string(),
+                        ),
+                        Some(info) if info.bt_devices.is_empty() => lines.push(
+                            if zh {
+                                "没有已连接的设备"
+                            } else {
+                                "No connected devices"
+                            }
+                            .to_string(),
+                        ),
+                        Some(info) => {
+                            let names = &info.bt_devices;
+                            lines.push(if zh {
+                                format!("已连接 {} 台设备", names.len())
+                            } else {
+                                format!("{} connected", names.len())
+                            });
+                            // 只列前三台：卡片跟着鼠标走，太长反而挡视线。
+                            for name in names.iter().take(3) {
+                                lines.push(format!("· {name}"));
+                            }
+                            if names.len() > 3 {
+                                lines.push(if zh {
+                                    format!("还有 {} 台", names.len() - 3)
+                                } else {
+                                    format!("and {} more", names.len() - 3)
+                                });
+                            }
+                        }
+                    }
+                }
+                if zh { "蓝牙" } else { "Bluetooth" }.to_string()
+            }
+            RadioTip::Hotspot => {
+                // 热点不看 `link_info`：它有自己的字段（走 Tethering 那套 API）。
+                let spot = self.hotspot.borrow();
+                match spot.as_ref() {
+                    None => lines.push(
+                        if zh {
+                            "正在读取…"
+                        } else {
+                            "Reading…"
+                        }
+                        .to_string(),
+                    ),
+                    Some(state) if !state.supported => lines.push(
+                        if zh {
+                            "这台电脑开不了热点"
+                        } else {
+                            "This PC can't share a hotspot"
+                        }
+                        .to_string(),
+                    ),
+                    Some(state) if !state.on => {
+                        lines.push(if zh { "已关闭" } else { "Turned off" }.to_string())
+                    }
+                    Some(state) => {
+                        if let Some(ssid) = state.ssid.as_ref() {
+                            lines.push(if zh {
+                                format!("热点：{ssid}")
+                            } else {
+                                format!("Network: {ssid}")
+                            });
+                        }
+                        lines.push(if zh {
+                            format!("{} 台设备已连接", state.clients)
+                        } else {
+                            format!("{} connected", state.clients)
+                        });
+                        // 和蓝牙卡片一个规矩：只列前三台，卡片跟着鼠标走、太长挡视线。
+                        lines.extend(hotspot_device_lines(&state.devices, state.clients, zh));
+                    }
+                }
+                if zh { "移动热点" } else { "Mobile hotspot" }.to_string()
+            }
+        };
+        (title, lines)
+    }
+
+    /// 无线电卡片每帧现算文字：后台读到新连接信息时，挂着的卡片自己就变了。
+    fn resolve_hover_tip(&self, mut tip: HoverTip, window: &mut Window) -> HoverTip {
+        let Some(kind) = tip.radio else {
+            return tip;
+        };
+        let (title, lines) = self.radio_tip(kind);
+        let title_width =
+            measure_text_width_sized(&title, self.fs(HOVER_TIP_TITLE_SIZE).as_f32(), window);
+        tip.text_width = lines.iter().fold(title_width, |widest, line| {
+            widest.max(measure_text_width_sized(
+                line,
+                self.fs(HOVER_TIP_LINE_SIZE).as_f32(),
+                window,
+            ))
+        });
+        tip.name = title;
+        tip.lines = lines;
+        tip
+    }
+
+    /// 把**当前**光标位置换算成提示条左上角：挂在光标下方，下面放不下就翻到上方，
     /// 左右再夹进面板宽度里（提示条比面板还长时不至于顶出去）。
-    fn hover_tip_layout(&self, mut tip: HoverTip) -> HoverTip {
-        let width = (tip.text_width + HOVER_TIP_PAD * 2.0).min(self.panel_width() - 8.0);
-        let height = HOVER_TIP_HEIGHT;
+    ///
+    /// 每帧都用最新光标重算，所以卡片会一直跟着鼠标走 —— 这也是它不会挡路的原因：
+    /// 卡片是纯 `div`、没有命中框，鼠标该到哪儿还是到哪儿。
+    fn hover_tip_layout(&self, mut tip: HoverTip, at: gpui::Point<Pixels>) -> HoverTip {
         let panel_width = self.panel_width();
         let panel_height = self.desired_height();
-        // 左右各留 6px：贴着面板边看着像被裁掉了一半。
-        let max_x = (panel_width - width - 6.0).max(6.0);
-        tip.x = (tip.x - width / 2.0).clamp(6.0, max_x);
-        tip.y = if tip.y + 12.0 + height <= panel_height {
-            tip.y + 12.0
+        // 内边距 / 行高跟着「面板字号」一起走：字调大了卡片也跟着大，
+        // 不然就是字变胖、框不变，看着就是「挤」。
+        let pad_x = self.fs(HOVER_TIP_PAD_X).as_f32();
+        let pad_y = self.fs(HOVER_TIP_PAD_Y).as_f32();
+        let title_line = self.fs(HOVER_TIP_TITLE_LINE).as_f32();
+        let line = self.fs(HOVER_TIP_LINE).as_f32();
+        let margin = self.fs(HOVER_TIP_MARGIN).as_f32();
+        let width = (tip.text_width + pad_x * 2.0 + HOVER_TIP_SLACK).min(panel_width - margin * 2.0);
+        let lines = 1.0 + tip.lines.len() as f32;
+        // 行高是**定死**的（`hover_tip_view` 里也按同一组数值设 `line_height`），
+        // 所以这里算出来的高度就是画出来的高度，不会被内容顶出去、也不会截掉最后一行。
+        let height = pad_y * 2.0 + title_line + (lines - 1.0) * line;
+        let x = at.x.as_f32();
+        let y = at.y.as_f32();
+        // 横向跟着光标走，但不许贴边：两边各留 `margin`。
+        let max_x = (panel_width - width - margin).max(margin);
+        tip.x = (x - width / 2.0).clamp(margin, max_x);
+        // 竖向优先挂在光标下方；下方放不下就翻到上方；两头都放不下（卡片比面板还高）
+        // 就夹进面板内 —— 宁可挡住光标，也不让最后一行掉到窗口外面去。
+        let below = y + 14.0;
+        let above = y - height - 12.0;
+        let max_y = (panel_height - height - margin).max(margin);
+        tip.y = if below + height <= panel_height - margin {
+            below
+        } else if above >= margin {
+            above
         } else {
-            (tip.y - height - 8.0).max(4.0)
+            below.clamp(margin, max_y)
         };
         tip.width = width;
         tip.height = height;
         tip
     }
 
-    /// 悬停提示的浮层：一块小卡片，浮在光标旁边，写全应用名。
+    /// 悬停提示的浮层：一块小卡片，浮在光标旁边。
+    ///
+    /// 第一行是标题（应用全名 / WiFi / 蓝牙），后面几行是补充信息。
     ///
     /// 纯 div（不带任何交互）：gpui 只给带监听 / 悬停样式的元素插命中框，
     /// 所以它不会挡住下面那颗图标的悬停 —— 否则提示一出就把自己的触发源顶掉，
     /// 鼠标没动也会开始一闪一闪。
     fn hover_tip_view(&self, tip: HoverTip) -> AnyElement {
-        div()
+        let mut card = div()
             .absolute()
             .left(px(tip.x))
             .top(px(tip.y))
             .w(px(tip.width))
             .h(px(tip.height))
             .flex()
-            .flex_none()
-            .items_center()
-            .px(px(HOVER_TIP_PAD))
+            .flex_col()
+            .justify_center()
+            .px(self.fs(HOVER_TIP_PAD_X))
+            .py(self.fs(HOVER_TIP_PAD_Y))
             .rounded(px(theme::RADIUS_SMALL))
             .bg(theme::surface_elevated())
             .border_1()
             .border_color(theme::border())
-            .text_size(self.fs(11.5))
-            .text_color(theme::text_primary())
             .whitespace_nowrap()
-            .truncate()
-            .child(tip.name)
-            .into_any_element()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(self.fs(HOVER_TIP_TITLE_SIZE))
+                    .line_height(self.fs(HOVER_TIP_TITLE_LINE))
+                    .text_color(theme::text_primary())
+                    .truncate()
+                    .child(tip.name),
+            );
+        if !tip.lines.is_empty() {
+            card = card.children(tip.lines.into_iter().map(|line| {
+                div()
+                    .flex_none()
+                    .text_size(self.fs(HOVER_TIP_LINE_SIZE))
+                    .line_height(self.fs(HOVER_TIP_LINE))
+                    .text_color(theme::text_secondary())
+                    .truncate()
+                    .child(line)
+            }));
+        }
+        card.into_any_element()
     }
 
     /// 竖向排版：设备（主音量）那一列。
@@ -3092,9 +3721,14 @@ impl Flyout {
                 volume: raw,
                 unmute,
             });
-            // 和主音量那根一样：真的变了才响。
+            // 和主音量那根一样：真的变了才响。响度跟着这个应用的新音量走 ——
+            // 拖应用滑条时听到的应该是「这个应用以后有多响」，不是设备那一声。
             if previous.map_or(true, |was| (was - value).abs() > 0.0001) {
-                crate::platform::sound::step(&drag_cfg, crate::config::VolumeGesture::AppDrag);
+                crate::platform::sound::step_app(
+                    &drag_cfg,
+                    crate::config::VolumeGesture::AppDrag,
+                    raw,
+                );
             }
         })
         .on_release(move |window, _cx| {
@@ -3515,10 +4149,17 @@ impl Flyout {
             .into_any_element()
     }
 
-    /// 底部的小图标按钮（22×22）。`active` 时图标用强调色、垫一层淡底。
+    /// 底部的小图标按钮（默认 22×22，跟着 `footer.icon_size` 一起长）。
+    /// `active` 时图标用强调色、垫一层淡底。
+    ///
+    /// `tip` 是这个按钮的名字：页脚一律只画图标，名字靠鼠标停一会儿浮出来的
+    /// 小卡片交代（和面板里应用图标、WiFi 那几张同一个 `watch_hover_tip`）。
     fn footer_icon_button(
+        metrics: FooterMetrics,
+        cx: &mut Context<Self>,
         id: &'static str,
         name: &'static str,
+        tip: &'static str,
         active: bool,
         onclick: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
@@ -3529,7 +4170,7 @@ impl Flyout {
         };
         let mut button = div()
             .id(id)
-            .size(px(22.))
+            .size(px(metrics.button))
             .flex()
             .flex_none()
             .items_center()
@@ -3537,55 +4178,11 @@ impl Flyout {
             .rounded(px(theme::RADIUS_SMALL))
             .cursor_pointer()
             .hover(|style| style.bg(theme::surface_hover()))
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.watch_hover_tip(tip, *hovered, window, cx);
+            }))
             .on_click(onclick)
-            .child(icon(name, 13.0, color));
-        if active {
-            button = button.bg(theme::accent_soft());
-        }
-        button.into_any_element()
-    }
-
-    /// 底部带文字的按钮（图标 + 文字）：音量合成器和响度均衡共用一套尺寸。
-    ///
-    /// `active` 时图标与文字都走强调色、垫一层淡底 —— 和置顶那个纯图标按钮
-    /// 是同一套「亮着」的表示法。
-    ///
-    /// `label` 传空就是纯图标（收成 22×22，和 `footer_icon_button` 同宽）：
-    /// 竖排面板一列只有四十来像素，文字放不下。
-    fn footer_label_button(
-        &self,
-        id: &'static str,
-        name: &'static str,
-        label: &'static str,
-        active: bool,
-        onclick: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> AnyElement {
-        let color = if active {
-            theme::accent()
-        } else {
-            theme::text_tertiary()
-        };
-        let with_text = !label.is_empty();
-        let mut button = div()
-            .id(id)
-            .h(px(22.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::RADIUS_SMALL))
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::surface_hover()))
-            .on_click(onclick)
-            .child(icon(name, 13.0, color));
-        if with_text {
-            button = button
-                .px(px(8.))
-                .gap(px(5.))
-                .child(div().text_size(self.fs(11.)).text_color(color).child(label));
-        } else {
-            button = button.w(px(22.));
-        }
+            .child(icon(name, metrics.draw_size(name), color));
         if active {
             button = button.bg(theme::accent_soft());
         }
@@ -3601,9 +4198,11 @@ impl Flyout {
     /// `stop_propagation`，否则会冒泡到面板本体的监听里（那边管着点空白收起）。
     fn radio_pair_button(
         &self,
+        metrics: FooterMetrics,
         cx: &mut Context<Self>,
         id: &'static str,
         icon_name: &'static str,
+        which: RadioTip,
         on: bool,
         toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         expand: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
@@ -3613,19 +4212,28 @@ impl Flyout {
         } else {
             theme::text_tertiary()
         };
+        // 右半那个展开箭头跟着图标一起长：13px 图标时还是原来那 16 宽。
+        let expand_w = metrics.expand_width();
+        // 中间那条竖分隔线：跟着高度走，别在大图标旁边缩成一个小点。
+        let divider_h = (12.0 * metrics.icon / 13.0).round().clamp(9.0, 18.0);
         div()
             .id(id)
-            .h(px(22.))
+            .h(px(metrics.button))
             .flex()
             .flex_none()
             .items_center()
             .rounded(px(theme::RADIUS_SMALL))
             .cursor_pointer()
             .overflow_hidden()
+            // 悬停整颗按钮（图标 + 展开箭头）都算：卡片内容是「当前连接情况」，
+            // 不是某一半的功能说明。
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                this.watch_radio_tip(which, *hovered, window, cx);
+            }))
             .child(
                 div()
                     .h_full()
-                    .w(px(22.))
+                    .w(px(metrics.button))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -3638,19 +4246,19 @@ impl Flyout {
                             toggle(this, cx);
                         }),
                     )
-                    .child(icon(icon_name, 13.0, color)),
+                    .child(icon(icon_name, metrics.draw_size(icon_name), color)),
             )
             .child(
                 div()
                     .w(px(1.))
-                    .h(px(12.))
+                    .h(px(divider_h))
                     .flex_none()
                     .bg(theme::border()),
             )
             .child(
                 div()
                     .h_full()
-                    .w(px(16.))
+                    .w(px(expand_w))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -3660,7 +4268,7 @@ impl Flyout {
                         cx.stop_propagation();
                         expand(event, window, cx);
                     })
-                    .child(icon("chevron-down", 11.0, theme::text_tertiary())),
+                    .child(icon("chevron-down", metrics.chevron, theme::text_tertiary())),
             )
             .into_any_element()
     }
@@ -3669,26 +4277,25 @@ impl Flyout {
     ///
     /// **以后加按钮就在这儿加一个分支**，别的都不用动 —— 显隐、排序、设置页里那张
     /// 列表、老配置的自动补全，全是照 `config::FOOTER_ITEMS` 那张表生成的。
-    /// `compact` = 竖排：带文字的按钮退化成纯图标。
+    ///
+    /// 页脚一律只画图标（0.99.6 起文字整块删了）：名字由悬停提示交代，
+    /// 提示的文案就是注册表里的 `zh` / `en`，不用再单独维护一份。
     fn footer_button(
         &self,
         cx: &mut Context<Self>,
         spec: &'static crate::config::FooterItemSpec,
         lang: Lang,
-        compact: bool,
+        metrics: FooterMetrics,
     ) -> AnyElement {
-        let label: &'static str = if spec.label && !compact {
-            lang.pick(spec.zh, spec.en)
-        } else {
-            ""
-        };
         match spec.id {
             "wifi" => {
                 let on = self.wifi_on(cx);
                 self.radio_pair_button(
+                    metrics,
                     cx,
                     "footer-wifi",
                     "wifi",
+                    RadioTip::Wifi,
                     on,
                     |this, cx| this.toggle_wifi(cx),
                     |_, _, _| crate::platform::shell::open_url("ms-availablenetworks:"),
@@ -3697,20 +4304,39 @@ impl Flyout {
             "bluetooth" => {
                 let on = self.bt_on(cx);
                 self.radio_pair_button(
+                    metrics,
                     cx,
                     "footer-bluetooth",
                     "bluetooth",
+                    RadioTip::Bluetooth,
                     on,
                     |this, cx| this.toggle_bt(cx),
                     |_, _, _| crate::platform::shell::bluetooth_panel(),
                 )
             }
+            // 移动热点。左半开关（开一次要等网卡和 ICS，见 `toggle_hotspot`），
+            // 右半跳到系统那一页改热点名 / 密码 —— 那两样这边不重复造。
+            "hotspot" => {
+                let on = self.hotspot_on(cx);
+                self.radio_pair_button(
+                    metrics,
+                    cx,
+                    "footer-hotspot",
+                    "hotspot",
+                    RadioTip::Hotspot,
+                    on,
+                    |this, cx| this.toggle_hotspot(cx),
+                    |_, _, _| crate::platform::shell::settings_page("network-mobilehotspot"),
+                )
+            }
             "loudness" => {
                 let on = self.cfg().loudness.enabled;
-                self.footer_label_button(
+                Self::footer_icon_button(
+                    metrics,
+                    cx,
                     "footer-loudness",
                     "levels",
-                    label,
+                    lang.pick(spec.zh, spec.en),
                     on,
                     cx.listener(|this: &mut Self, _, _window, cx| {
                         this.toggle_global_loudness(cx);
@@ -3719,26 +4345,39 @@ impl Flyout {
             }
             // 走托盘菜单那一条（`sndvol.exe -a <光标位置>`），窗口落在鼠标旁；
             // 不带参数直接起 sndvol 会固定弹在屏幕最左边（实测 x=0）。
-            "mixer" => self.footer_label_button(
+            "mixer" => Self::footer_icon_button(
+                metrics,
+                cx,
                 "footer-mixer",
                 "adjustments",
-                label,
+                lang.pick(spec.zh, spec.en),
                 false,
                 |_, _, _| crate::platform::shell::legacy_mixer(),
             ),
             // 没有「打开设置」的回调就不画（OSD 那种独立实例没有设置页）。
             "settings" => match self.on_open_settings.clone() {
                 Some(callback) => Self::footer_icon_button(
+                    metrics,
+                    cx,
                     "footer-settings",
                     "settings",
+                    lang.pick(spec.zh, spec.en),
                     false,
                     move |_, window, cx| callback(window, cx),
                 ),
                 None => div().into_any_element(),
             },
+            // 钉住之后提示跟着变成「取消置顶」：那颗按钮点一下是松开，不是再钉一次。
             "pin" => Self::footer_icon_button(
+                metrics,
+                cx,
                 "footer-pin",
                 "pin",
+                if self.pinned {
+                    lang.pick("取消置顶", "Unpin")
+                } else {
+                    lang.pick(spec.zh, spec.en)
+                },
                 self.pinned,
                 cx.listener(|this: &mut Self, _, window, cx| {
                     this.set_pinned(!this.pinned, window, cx);
@@ -3753,14 +4392,16 @@ impl Flyout {
         let config = self.cfg();
         let lang = config.language;
         let vertical = config.panel_layout.is_vertical();
+        // 图标大小只算一次，这一帧里所有按钮共用同一份尺寸。
+        let metrics = FooterMetrics::of(&config);
 
         // 页脚是两头对齐的：左边一拨（系统状态）、右边一拨（面板自己的动作）。
         // 哪一拨摆在哪儿、谁在前谁在后，全看配置里那份列表 —— 同一侧里保序。
         //
-        // 竖排一列只有四十来像素宽：两拨塞不下，也画不了带文字的按钮，
-        // 所以沿用老规矩只画右边那拨、且只画图标。
-        let mut left = div().flex().items_center().gap(px(2.));
-        let mut right = div().flex().items_center().gap(px(2.));
+        // 竖排一列只有四十来像素宽：两拨塞不下，
+        // 所以沿用老规矩只画右边那拨。
+        let mut left = div().flex().items_center().gap(px(FOOTER_GAP));
+        let mut right = div().flex().items_center().gap(px(FOOTER_GAP));
         let (mut has_left, mut has_right) = (false, false);
         for item in &config.footer.items {
             if !item.visible {
@@ -3772,7 +4413,7 @@ impl Flyout {
             if vertical && item.side.is_left() {
                 continue;
             }
-            let element = self.footer_button(cx, spec, lang, vertical);
+            let element = self.footer_button(cx, spec, lang, metrics);
             if item.side.is_left() {
                 left = left.child(element);
                 has_left = true;
@@ -3784,7 +4425,6 @@ impl Flyout {
 
         let mut footer = div()
             .h(self.su(theme::FOOTER_HEIGHT))
-            .px(px(14.))
             .flex()
             .flex_none()
             .items_center()
@@ -3793,20 +4433,96 @@ impl Flyout {
             .border_t_1()
             .border_color(theme::border());
 
-        footer = if vertical {
-            footer.justify_end().child(right)
-        } else {
-            match (has_left, has_right) {
-                // 两拨都在才两头对齐。只剩一拨时别用 `justify_between` ——
-                // 它会把孤零零那一拨顶到左边去，看着像「位置被改了」。
-                (true, true) => footer.justify_between().child(left).child(right),
-                (true, false) => footer.justify_start().child(left),
-                (false, true) => footer.justify_end().child(right),
-                (false, false) => footer,
-            }
+        if vertical {
+            // 竖排：一列宽，不滚（图标也不跟随大小，见 `FooterMetrics::of`）。
+            return footer
+                .px(px(FOOTER_PAD_X))
+                .justify_end()
+                .child(right)
+                .into_any_element();
+        }
+
+        // 横排：整条是一行「左拨 + 弹性空隙 + 右拨」。图标调大后一行可能比面板宽，
+        // 那就变成可以横向滚的一条（滚轮 + 撞到头的回弹）。
+        let panel_width = config.flyout_width();
+        let scroll = self.footer_scroll.clone();
+        let (from, to, bulge, seq) = (
+            scroll.from.get(),
+            scroll.to.get(),
+            scroll.bulge.get(),
+            scroll.seq.get(),
+        );
+
+        let mut row = div()
+            .id("footer-row")
+            .relative()
+            .h_full()
+            // 至少铺满面板，`justify_between` 才分得开两拨；内容更宽时这行自己长出去，
+            // 超出的部分就是可滚的那一段。
+            .min_w(px(panel_width))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(FOOTER_GAP))
+            .px(px(FOOTER_PAD_X))
+            // 量内容宽：减掉面板宽就是可滚距离。写在 Cell 里，滚轮那一帧读。
+            .child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    {
+                        let scroll = scroll.clone();
+                        move |bounds, _, _, _| {
+                            let over = (f32::from(bounds.size.width) - panel_width).max(0.0);
+                            if (over - scroll.max.get()).abs() > 0.5 {
+                                scroll.max.set(over);
+                                // 内容变窄了（换字号 / 收起按钮）：把偏移夹回来，
+                                // 免得停在一片空白上。
+                                if scroll.to.get() > over {
+                                    scroll.from.set(over);
+                                    scroll.to.set(over);
+                                    scroll.seq.set(scroll.seq.get().wrapping_add(1));
+                                }
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .left_0()
+                .top_0()
+                .size_full(),
+            );
+
+        row = match (has_left, has_right) {
+            // 两拨都在才两头对齐。只剩一拨时别用 `justify_between` ——
+            // 它会把孤零零那一拨顶到左边去，看着像「位置被改了」。
+            (true, true) => row.justify_between().child(left).child(right),
+            (true, false) => row.justify_start().child(left),
+            (false, true) => row.justify_end().child(right),
+            (false, false) => row,
         };
 
-        footer.into_any_element()
+        let row = row.with_animation(
+            ElementId::Name(SharedString::from(format!("footer-scroll-{seq}"))),
+            Animation::new(Duration::from_millis(240)),
+            move |element, progress| {
+                element.ml(px(-anim::scroll_offset(from, to, bulge, progress)))
+            },
+        );
+
+        footer
+            .child(
+                div()
+                    .flex_1()
+                    // `min_w_0` 不能省：不然这一格会被内容顶宽，永远滚不起来。
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .on_scroll_wheel(cx.listener(Self::on_footer_wheel))
+                    .child(row),
+            )
+            .into_any_element()
     }
 }
 
@@ -3831,6 +4547,9 @@ impl Flyout {
     /// （强调色 + 淡底）是同一份状态，不存在「看着钉着其实没钉」。
     fn set_pinned(&mut self, pinned: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.pinned = pinned;
+        // 页脚那颗按钮的提示写的是「置顶 / 取消置顶」，点完意思就反了：
+        // 挂着的那张卡先收掉，鼠标移开再回来会按新状态重新挂。
+        self.clear_hover_tip(cx);
         crate::windows::platform::set_topmost(window, pinned);
         if pinned {
             // 已经开着也要重新顶一下：别的置顶窗口可能正压在它上面。
@@ -4176,13 +4895,29 @@ impl Flyout {
 
     fn show_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
+        // 页脚横向滚动回到最左边：上一次看到哪儿不该带到这一次。
+        self.footer_scroll.reset();
         // 融合的亮度块：每次弹出都对一次（开关、排版、显示器台数都可能变过），
         // 尺寸算在 `brightness_room` 里，后面 `enter` 用的就是这一份。
         self.sync_brightness_embed(cx);
+        // 每次弹出都让 DDC/CI 线程重扫一遍（显示器自己的按钮、游戏切全屏都可能
+        // 改过亮度）。**块还没挂上时更要扫**：开机自启那阵子显卡刚上电、显示器
+        // 还在打盹，启动时那一次扫描往往是空的，块就挂不上 —— 以前这里只在
+        // 「块已经挂着」时才重读，于是那种空扫描之后再也没有第二次机会，用户
+        // 看到的是「刚开机的面板里没有亮度条，去设置里点一下才有」（打开设置页
+        // 做的正是这一次重扫）。
+        self.display_engine
+            .send(crate::display::DisplayCommand::Refresh);
+        if crate::platform::hotkey::trace_enabled() {
+            crate::platform::hotkey::trace("面板弹出：让 DDC/CI 线程重扫亮度");
+        }
         self.activity.reset();
         // WiFi / 蓝牙开关状态：弹出时先读一次，之后由 `watch_radios` 在可见期间盯着。
         // 这里不是 render 上下文，`refresh_radios` 里的 spawn 不会把 App 重入借用。
         self.refresh_radios(cx);
+        // 连接信息（SSID / 信号 / IPv4 / 蓝牙设备）也顺手读一次：悬停卡片要用，
+        // 而且它比开关状态慢，不能等鼠标真停上去才开始读。
+        self.refresh_link_info(cx);
         self.watch_radios(cx);
         // 每次弹出都从列表顶部开始，别接着上次的滚动位置。
         self.apps_scroll.scroll_to_item(0);
@@ -4262,6 +4997,37 @@ impl Flyout {
             self.start_slide(window, cx, run);
         } else {
             self.rest_offset = 0.0;
+        }
+        // 调试（配合上面的 `late_room`）：动画起步 60ms 之后把融合亮度块真挂上、
+        // 重排一次 —— 这就是开机那一下的时序。`retarget` 生效的话，动画会改落
+        // 新位置；不生效（mode 5）就停在按「矮面板」算出来的旧位置上，底边压进任务栏。
+        let late_now = crate::platform::logfile::read_flag("leak_workarea.on");
+        if matches!(late_now, Some(4) | Some(5)) {
+            let no_retarget = late_now == Some(5);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if !this.visible {
+                        return;
+                    }
+                    // 先把真实尺寸恢复回来（`late_room` 只在 parked 那次动过手脚）。
+                    this.measure_brightness_room();
+                    this.update_frame(window, cx);
+                    crate::platform::hotkey::trace(&format!(
+                        "late_room no_retarget={no_retarget} base_frame={:.0},{:.0} {:.0}x{:.0} slide={} offset={:.1}",
+                        this.base_frame.0,
+                        this.base_frame.1,
+                        this.base_frame.2,
+                        this.base_frame.3,
+                        this.slide.is_some(),
+                        this.slide.as_ref().map(|s| s.offset()).unwrap_or(-1.0)
+                    ));
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -4490,9 +5256,64 @@ impl Flyout {
             screen.size.width.as_f32(),
             screen.size.height.as_f32(),
         );
+        // **开机后第一次**弹出时系统报的工作区有时还没扣掉任务栏（explorer 刚铺完
+        // 桌面）。按那份工作区摆，面板底边正好压到任务栏上；第一次弹出又排在任务栏
+        // 的 z 序之后，最下面一截就被吃掉。这里拿任务栏的真实矩形再收一次。
+        //
+        // 调试：`dist/leak_workarea.on` 里写 `1` = 按「工作区 = 整块屏」摆**且不修**
+        // （复现开机早期那种局面），写 `2` = 同样泄漏但走修复 —— 两个放一起比
+        // 就能确认修复有效。写 `3` = 再假装「亮度块还没挂上」（开机 DDC 还没醒），
+        // 高度会少一整块；写 `4` / `5` = 模拟「动画跑到一半亮度块才挂上」，
+        // 区别是 `5` 关掉 `retarget`（对照组，验证中途改目标真的有用）。
+        // 用文件而不是环境变量：进程会为自己提权再起一份，环境变量在那一步就丢了。
+        let leak = crate::platform::logfile::read_flag("leak_workarea.on");
+        let base_area = if leak.is_some() { screen } else { area };
+        if leak == Some(3) && self.brightness_room.0 > 0.0 {
+            self.set_brightness_room(0.0, self.brightness_room.1);
+        }
+        let area = if leak == Some(1) {
+            base_area
+        } else {
+            let (x, y, w, h) = crate::windows::platform::work_area_without_taskbar(
+                (
+                    base_area.origin.x.as_f32(),
+                    base_area.origin.y.as_f32(),
+                    base_area.size.width.as_f32(),
+                    base_area.size.height.as_f32(),
+                ),
+                self.screen,
+                window.scale_factor(),
+            );
+            gpui::Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+        };
         // 工作区高度得**先量再算尺寸**：列表能放几行看它（`max_app_rows`），
         // 顺序反过来的话第一帧会按上一块屏（或默认 1080）算，换屏时高度跳一下。
         self.work_height = area.size.height.as_f32();
+        // 调试：`dist/leak_workarea.on` 写 `4` = 模拟「开机第一次弹出、DDC 扫描晚到」——
+        // 定位这一刻把融合亮度块按「还没挂上」算（面板矮一整块），然后在入场动画
+        // 开始 60ms 之后真挂上、重排一次。没有 `retarget` 的话面板会停在旧目标上，
+        // 底边正好压进任务栏；有 `retarget` 就应当落在正常位置的底边。
+        // 写 `5` = 同样的时序但**关掉** `retarget`（对照组，验证修复真的起作用）。
+        let late_flag = crate::platform::logfile::read_flag("leak_workarea.on");
+        let late_room = matches!(late_flag, Some(4) | Some(5));
+        // 只在「入场那一次定位」上做手脚：后续重排必须按真实尺寸来，
+        // 不然这块矮的假尺寸会一直跟着，永远长不回正常高度。
+        if late_room && parked {
+            self.set_brightness_room(0.0, self.brightness_room.1);
+        }
+        if crate::platform::hotkey::trace_enabled() {
+            crate::platform::hotkey::trace(&format!(
+                "flyout work area {:.0},{:.0} {:.0}x{:.0} screen={:.0},{:.0} {:.0}x{:.0}",
+                area.origin.x.as_f32(),
+                area.origin.y.as_f32(),
+                area.size.width.as_f32(),
+                area.size.height.as_f32(),
+                self.screen.0,
+                self.screen.1,
+                self.screen.2,
+                self.screen.3,
+            ));
+        }
         let (width, height) = self.panel_size();
         self.last_height = height;
         // 面板贴任务栏所在的边，并沿垂直/水平方向对齐到屏幕右下角，
@@ -4598,10 +5419,44 @@ impl Flyout {
         } else {
             SlideDriver::Window
         };
+        // 重排的时候面板可能正在滑：动画线程手上的是**起步那一刻**的目标位置，
+        // 而这里刚算出一个新的（高度变了、工作区也修正过了）。把新目标喂回去，
+        // 它下一帧就改往新位置落 —— 不然会停在旧目标上，整块偏向一侧。
+        // `Content` 驱动要重排就已经走 `refresh_layout`（它会把动画收掉），
+        // 所以这里只管挪窗那一路。
+        if !parked {
+            if let Some(RunningSlide::Window(handle)) = self.slide.as_ref() {
+                if !handle.is_done() && !matches!(late_flag, Some(5)) {
+                    handle.retarget(
+                        (origin.x.as_f32(), origin.y.as_f32()),
+                        slide_vector(self.edge, 1.0),
+                    );
+                }
+            }
+        }
         // 挪窗时窗口本来就该停在起点（整块在屏幕外），一步落到位，中间不留
         // 「在目标位置停一帧」的空档；挪画面时窗口恒定停在终位。
-        let placed = if parked && self.driver == SlideDriver::Window {
-            let (dx, dy) = slide_vector(self.edge, distance);
+        //
+        // 重排时（`parked == false`）窗口按**终位**摆，画面偏移在紧接着的
+        // `apply_slide` 里补上。挪窗那一路两者都会动窗口，所以要把「终位 + 偏移」
+        // 一次摆对：中间那一刻窗口会出现在终位上，看着就是抖一下。
+        // 下面算 `offset` 时已经按动画此刻的真实偏移算，这里先算出最终落点。
+        // 没有滑动在跑的时候一律按「已经在终位」算：`slide_offset` 只对正在演的那一段
+        // 有意义，留着旧值会把窗口挪到屏幕外（见 `start_slide` 收尾那段注释）。
+        // 动画正在跑的时候取**它此刻真实的偏移**，不取 `slide_offset` —— 挪窗那一路
+        // 每一帧是动画线程直接 `SetWindowPos` 的，字段里留着的是起步时那一帧的值；
+        // 拿它再摆一次，等于把窗口往回拽一段（重排时看着就是「抖一下」）。
+        let offset = if parked {
+            distance
+        } else if let Some(slide) = self.slide.as_ref() {
+            slide.offset()
+        } else {
+            0.0
+        };
+        // 挪窗那一路的窗口位置就是「终位 + 位移」：把 `apply_slide` 要摆的结果
+        // 直接算进 `placed`，一次 `SetWindowPos` 到位，不经过「先落终位再挪出去」。
+        let placed = if self.driver == SlideDriver::Window {
+            let (dx, dy) = slide_vector(self.edge, offset);
             point(
                 px(origin.x.as_f32() + dx),
                 px(origin.y.as_f32() + dy),
@@ -4614,15 +5469,6 @@ impl Flyout {
             gpui::Bounds::new(placed, size(px(width), px(height))),
             window.scale_factor(),
         );
-        // 没有滑动在跑的时候一律按「已经在终位」算：`slide_offset` 只对正在演的那一段
-        // 有意义，留着旧值会把窗口挪到屏幕外（见 `start_slide` 收尾那段注释）。
-        let offset = if parked {
-            distance
-        } else if self.slide.is_some() {
-            self.slide_offset
-        } else {
-            0.0
-        };
         self.apply_slide(window, offset);
         // 记一笔自己的位置：亮度面板要贴着这一侧摆。
         crate::gui::set_flyout_frame(cx, (origin.x.as_f32(), origin.y.as_f32(), width, height));
@@ -4775,12 +5621,18 @@ impl Render for Flyout {
             .clone()
             .map(|menu| self.device_menu_view(menu, cx));
 
-        // 应用图标上的全名提示（悬停 400ms 才挂出来），压在所有浮层之上。
-        let tip_overlay = self
-            .hover_tip
-            .borrow()
-            .clone()
-            .map(|tip| self.hover_tip_view(tip));
+        // 应用图标 / WiFi / 蓝牙上的悬停卡片（悬停 400ms 才挂出来），压在所有浮层之上。
+        //
+        // 位置每帧按**当前**光标重算：鼠标一挪，卡片就跟着走（`hover_tip` 里存的
+        // 只是出现那一刻的位置）。跟着走的代价是鼠标移动时要重绘，所以下面根节点
+        // 那条 `on_mouse_move` 只在卡片真的挂着时才 `notify`。
+        let tip_now = self.hover_tip.borrow().clone();
+        let tip_overlay = tip_now.map(|tip| {
+            // 无线电卡片的内容每帧现算（连接信息可能刚读回来）。
+            let tip = self.resolve_hover_tip(tip, window);
+            let tip = self.hover_tip_layout(tip, window.mouse_position());
+            self.hover_tip_view(tip)
+        });
 
         // 竖向排版没有一整个「名字栏」可以就地换成输入框，改名时浮一张小卡片。
         let rename_overlay = if vertical {
@@ -4818,7 +5670,14 @@ impl Render for Flyout {
                 style.font_weight(weight)
             })
             // 字间距也是文本样式，挂根节点整棵树继承（子节点只覆盖字号，不会盖掉它）。
-            .when(spacing != px(0.), |style| style.letter_spacing(spacing));
+            .when(spacing != px(0.), |style| style.letter_spacing(spacing))
+            // 悬停卡片跟着鼠标走：卡片挂着的时候，鼠标每动一下重绘一次；
+            // 平时划过面板不重绘（整块面板几百个元素，白重绘没必要）。
+            .on_mouse_move(cx.listener(|this, _: &gpui::MouseMoveEvent, _window, cx| {
+                if this.hover_tip.borrow().is_some() {
+                    cx.notify();
+                }
+            }));
 
         // 融合的亮度块：横排是整条（上 / 下），竖排是一列（左 / 右）。
         // 尺寸必须和 `desired_height` / `panel_width` 里加的那一笔对得上，
@@ -5089,8 +5948,39 @@ fn split_device_name(name: &str) -> (String, Option<String>) {
     (head.to_string(), Some(tail.to_string()))
 }
 
+/// 热点卡片里「连着谁」那几行：念名字、最多三台、剩下的报个数。
+///
+/// 台数以 `clients` 为准 —— 有些客户端只报 MAC、名字是空的，它们进不了 `names`，
+/// 但确实连着，不能因为列表短就把「3 台」说成「1 台」。
+fn hotspot_device_lines(names: &[String], clients: u32, zh: bool) -> Vec<String> {
+    /// 只列三台：卡片跟着鼠标走，太长挡视线（和蓝牙卡片同一个数）。
+    const LISTED: usize = 3;
+    let mut lines: Vec<String> = names
+        .iter()
+        .take(LISTED)
+        .map(|name| format!("· {name}"))
+        .collect();
+    // `saturating_sub`：万一系统先报了名字、`ClientCount` 还是上一轮的小数字
+    // （两次调用之间刚好断开一台），这里不能算出「还有 -1 台」。
+    let rest = clients.saturating_sub(names.len().min(LISTED) as u32);
+    if rest > 0 {
+        lines.push(if zh {
+            format!("还有 {rest} 台")
+        } else {
+            format!("and {rest} more")
+        });
+    }
+    lines
+}
+
 /// 量一段文字在面板里的实际宽度（用窗口当前字体，字号与应用名一致）。
 fn measure_text_width(text: &str, window: &mut Window) -> f32 {
+    measure_text_width_sized(text, 12.5, window)
+}
+
+/// 同上，但指定字号 —— 提示卡里标题和详情是两档字号，按 12.5 一刀切量，
+/// 要么把卡片撑宽、要么让详情行末尾被省略号吃掉。
+fn measure_text_width_sized(text: &str, size: f32, window: &mut Window) -> f32 {
     let font = window.text_style().font();
     let run = TextRun {
         len: text.len(),
@@ -5103,7 +5993,7 @@ fn measure_text_width(text: &str, window: &mut Window) -> f32 {
     };
     window
         .text_system()
-        .layout_line(text, px(12.5), &[run], None)
+        .layout_line(text, px(size), &[run], None)
         .width
         .as_f32()
 }
@@ -5281,13 +6171,90 @@ impl Flyout {
 #[cfg(test)]
 mod tests {
     use super::{
-        HOLD_SETTLE, MUTE_OVERRIDE_FOR, MuteNote, ReleaseNote, V_FADER_HEIGHT, V_FADER_MIN,
-        VOLUME_HOLD_FOR, app_row_limit, note_muted, resolve_held_volume, resolve_muted,
-        shown_muted, slider_unmute, slide_distance_of, split_device_name, vertical_columns,
+        FOOTER_ICON_INK, FOOTER_ICON_TARGET, FooterMetrics, HOLD_SETTLE, MUTE_OVERRIDE_FOR,
+        MuteNote, ReleaseNote, V_FADER_HEIGHT, V_FADER_MIN, VOLUME_HOLD_FOR, app_row_limit,
+        hotspot_device_lines, note_muted, resolve_held_volume, resolve_muted, shown_muted,
+        slider_unmute, slide_distance_of, split_device_name, vertical_columns,
         vertical_fader_height, vertical_panel_height, volume_readout,
     };
     use crate::config::{Config, VolumeGesture};
+    use crate::i18n::Lang;
     use crate::ui::theme;
+
+    /// 页脚图标的尺寸换算：默认值必须和以前写死的 13 / 22 / 11 一个像素都不差，
+    /// 调大之后按钮要跟着长、但不能顶穿 36 高的页脚。
+    #[test]
+    fn footer_metrics_keep_the_old_size_by_default() {
+        let config = Config::default();
+        let metrics = FooterMetrics::of(&config);
+        assert_eq!(metrics.icon, 13.0);
+        assert_eq!(metrics.button, 22.0, "默认按钮还是 22，别悄悄变宽");
+        assert_eq!(metrics.chevron, 11.0, "默认箭头还是 11");
+    }
+
+    /// 调大：图标、按钮、箭头一起长；页脚 36 高留出上下各 3 的余量。
+    #[test]
+    fn footer_metrics_grow_with_the_icon_and_stay_inside_the_footer() {
+        let mut small = Config::default();
+        small.footer.icon_size = 11;
+        let mut big = Config::default();
+        big.footer.icon_size = 22;
+        let (small, big) = (FooterMetrics::of(&small), FooterMetrics::of(&big));
+        assert_eq!(big.icon, 22.0);
+        assert!(big.button > small.button, "按钮要跟着长");
+        assert!(
+            big.button <= theme::FOOTER_HEIGHT - 6.0,
+            "最高的按钮也得在页脚里留出上下各 3 像素（{}）",
+            big.button
+        );
+        assert!(big.chevron > small.chevron);
+
+        // 手改配置文件写成天文数字：钳到上限，别把页脚撑爆。
+        let mut huge = Config::default();
+        huge.footer.icon_size = 400;
+        let huge = FooterMetrics::of(&huge);
+        assert_eq!(huge.icon, 22.0);
+        assert_eq!(huge.button, 30.0);
+    }
+
+    /// 视觉归一：墨迹长边补齐之后，几颗图标的「看得见的大小」应该差不多。
+    #[test]
+    fn footer_icons_look_the_same_size() {
+        let ink = |metrics: FooterMetrics, name: &str| {
+            let ratio = FOOTER_ICON_INK
+                .iter()
+                .find(|(icon, _)| *icon == name)
+                .map(|(_, ink)| *ink)
+                .unwrap();
+            metrics.draw_size(name) * ratio
+        };
+
+        let config = Config::default();
+        let metrics = FooterMetrics::of(&config);
+        // 默认 13：蓝牙原来画到 90% 的格子，现在要缩回去，和 wifi 一样高。
+        let wifi = ink(metrics, "wifi");
+        let bluetooth = ink(metrics, "bluetooth");
+        assert!(
+            (wifi - bluetooth).abs() < 0.4,
+            "wifi {wifi} vs 蓝牙 {bluetooth} 应该看着一样大"
+        );
+        // 所有页脚图标都在一条线上。
+        for (name, _) in FOOTER_ICON_INK {
+            let size = ink(metrics, name);
+            assert!(
+                (size - FOOTER_ICON_TARGET * 13.0).abs() < 1.0,
+                "{name} 的墨迹长边 {size} 偏了"
+            );
+        }
+
+        // 调到 22：放大后被按钮上限削掉一点，但差距不能变大。
+        let mut big = Config::default();
+        big.footer.icon_size = 22;
+        let big = FooterMetrics::of(&big);
+        let (wifi, bluetooth) = (ink(big, "wifi"), ink(big, "bluetooth"));
+        assert!((wifi - bluetooth).abs() < 0.4, "22 时也要齐（{wifi} / {bluetooth}）");
+        assert!(wifi > 13.0, "调大之后图标确实变大了");
+    }
 
     /// 点一下滑条（同一次手势的第一下，没有「上一次」）也要按方向解除静音。
     ///
@@ -5588,6 +6555,47 @@ mod tests {
         assert_eq!(
             slide_distance_of((0.0, 0.0, 0.0, 0.0), screen, crate::windows::platform::TaskbarEdge::Bottom),
             0.0
+        );
+    }
+
+    /// 热点卡片念设备名：最多列三台，剩下的报个数，台数以 `clients` 为准。
+    #[test]
+    fn hotspot_card_lists_device_names() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+        // 一台都不连：没有名字，也没有「还有 N 台」。
+        assert!(hotspot_device_lines(&[], 0, true).is_empty());
+
+        // 两台、名字都有。
+        assert_eq!(
+            hotspot_device_lines(&names(&["iPad", "Pixel 8"]), 2, true),
+            ["· iPad", "· Pixel 8"]
+        );
+
+        // 五台：列三台 + 「还有 2 台」。
+        assert_eq!(
+            hotspot_device_lines(&names(&["A", "B", "C", "D", "E"]), 5, true),
+            ["· A", "· B", "· C", "还有 2 台"]
+        );
+
+        // 只报 MAC、没名字的那几台：列表短，但数量照样按 `clients` 报。
+        assert_eq!(
+            hotspot_device_lines(&names(&["iPad"]), 3, true),
+            ["· iPad", "还有 2 台"]
+        );
+        // 一台名字都没有，也得把台数说出来。
+        assert_eq!(hotspot_device_lines(&[], 2, true), ["还有 2 台"]);
+
+        // 英文版同一套。
+        assert_eq!(
+            hotspot_device_lines(&names(&["A", "B", "C", "D"]), 4, false),
+            ["· A", "· B", "· C", "and 1 more"]
+        );
+
+        // 名字比 `clients` 还多（两次调用之间刚断开一台）时不能算出负数。
+        assert_eq!(
+            hotspot_device_lines(&names(&["A", "B", "C", "D"]), 3, true),
+            ["· A", "· B", "· C"]
         );
     }
 }

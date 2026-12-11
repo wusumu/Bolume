@@ -204,6 +204,28 @@ impl TrayMenu {
         let cfg = self.config.borrow().get().clone();
         let devices = self.snapshot.borrow().devices.clone();
         self.rows = build_rows(&cfg, &devices);
+        // 剪贴板里有升级包就顶一条「安装升级包」。
+        //
+        // 和原生菜单（`gui::build_tray_menu`）保持同一套判断：两边都掉进
+        // `update_drop::pending_package()`，所以「复制一张图 → 冒出升级项」
+        // 不会在任何一个样式下发生。
+        //
+        // **插在 `build_rows` 之后、而不是函数里**：`build_rows` 还被设置页的
+        // 编辑预览和量宽用到，那两处不该看到这条（它取决于剪贴板，不是配置）。
+        if crate::windows::update_drop::pending_package().is_some() {
+            let label = crate::gui::tray_action_label(cfg.language, "install-clipboard-package")
+                .unwrap_or("Install update package")
+                .to_string();
+            self.rows.insert(
+                0,
+                Row::Action {
+                    id: "install-clipboard-package".to_string(),
+                    label,
+                    icon: action_icon("install-clipboard-package"),
+                },
+            );
+            self.rows.insert(1, Row::Separator);
+        }
         self.open = None;
         self.hovered = None;
         self.hovered_sub = None;
@@ -688,6 +710,9 @@ pub fn action_icon(id: &str) -> Option<&'static str> {
         "legacy-playback" => "headphones",
         "legacy-recording" => "microphone",
         "restart" => "restart",
+        // 和升级卡片用同一个图标（`update_drop` 里那句 `icon("restore", 22.)`）。
+        "install-clipboard-package" => "restore",
+        "about" => "info",
         "settings" => "settings",
         "quit" => "power",
         _ => return None,

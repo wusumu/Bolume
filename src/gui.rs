@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    path::PathBuf,
     rc::Rc,
     sync::{
         Mutex, OnceLock,
@@ -69,8 +70,17 @@ struct AppState {
     /// 一块屏一扇窗，键是「显示器键」（见 `osd::monitor_keys`）；
     /// 「全部显示器」时这里会有好几条。
     osd: RefCell<Vec<(u32, WindowHandle<crate::windows::Osd>)>>,
+    /// 「把发布包拖到托盘上」的投放框：第一次真要用了才创建。
+    update_drop: RefCell<Option<WindowHandle<crate::windows::UpdateDrop>>>,
+    /// 正在换文件（监测线程据此不再收窗口，用户才看得见「正在更新」）。
+    update_busy: Rc<Cell<bool>>,
+    /// 「发现新版本」提示卡：和投放框一样，隐藏创建、要用才露头。
+    update_notice: RefCell<Option<WindowHandle<crate::windows::UpdateNotice>>>,
     /// OSD 布局编辑器（单独一扇可缩放的窗口）。
     osd_editor: RefCell<Option<WindowHandle<crate::windows::OsdEditor>>>,
+    /// 拖拽拾取的实时状态卡：按住「拖动到要禁用的窗口上」时跟着光标浮出来。
+    /// 和投放框同一套做法 —— 隐藏创建，真拖起来才露头。
+    pick_hint: RefCell<Option<WindowHandle<crate::windows::PickHint>>>,
     /// DDC/CI 工作线程：显示器列表与读写都走它。
     display_engine: Rc<DisplayEngine>,
     /// 最近一次枚举到的显示器（亮度窗口与设置页共用）。
@@ -97,6 +107,11 @@ struct AppState {
     /// 更远的值。拿这次回读盖掉本地预测，下一档又从旧值重算 —— 按住不放时数值
     /// 会来回跳（74 → 76 → 74），写下去的还常常是重复值，手感上就是「回弹 + 阻力」。
     brightness_override: Rc<RefCell<HashMap<String, BrightnessNote>>>,
+    /// WiFi / 蓝牙的连接信息（连着哪个 SSID、信号、IPv4、已连接设备）。
+    ///
+    /// 面板的悬停卡片和托盘提示共用这一份：后台每十来秒读一次（要枚举网络和
+    /// 蓝牙设备，不能跟着音量快照 30Hz 走），`None` = 还没读到。
+    link_info: Rc<RefCell<Option<crate::platform::radio::LinkInfo>>>,
 }
 
 /// 亮度「先声夺人」的记录：刚写下去的目标 + 时间 + 这笔要顶多久。
@@ -156,6 +171,14 @@ fn resolve_brightness(map: &mut HashMap<String, BrightnessNote>, key: &str, real
     }
     note.want
 }
+
+/// 设置窗口的最小尺寸（逻辑像素）。
+///
+/// 700×500 是「侧栏 11 格 + 左下角版本块 + 右边内容」都站得住的下限：再矮，
+/// 侧栏底部那块会和导航叠在一起；再窄，右边那种「标题 + 说明 + 按钮」的行开始挤。
+/// 记住的自定义尺寸也按这个收，别让老配置把窗恢复成更小的样子。
+const MIN_WIDTH: f32 = 700.0;
+const MIN_HEIGHT: f32 = 500.0;
 
 /// 音量面板当前的窗口矩形（逻辑像素：x, y, 宽, 高）。
 pub fn flyout_frame(cx: &App) -> Option<(f32, f32, f32, f32)> {
@@ -245,11 +268,12 @@ pub fn preview_osd_request(cx: &App, function: OsdFunction) -> crate::windows::o
 /// 一台都没有的时候亮度面板整个不出场，设置页那两个开关也置灰 ——
 /// 弹一扇只能说「没有可调的显示器」的窗，不如干脆不弹。
 pub fn any_adjustable_display(cx: &App) -> bool {
-    cx.global::<AppState>()
-        .displays
-        .borrow()
-        .iter()
-        .any(|display| display.adjustable())
+    adjustable_count(&cx.global::<AppState>().displays.borrow()) > 0
+}
+
+/// 列表里能调的那几台有几台（和面板、亮度窗口同一份口径）。
+fn adjustable_count(list: &[DisplayInfo]) -> usize {
+    list.iter().filter(|display| display.adjustable()).count()
 }
 
 /// 融合模式那块亮度块（音量面板里的子视图）要用的几样东西。
@@ -548,15 +572,32 @@ pub fn run(
                 app_menu: RefCell::new(None),
                 brightness: RefCell::new(None),
                 osd: RefCell::new(Vec::new()),
+                update_drop: RefCell::new(None),
+                update_busy: Rc::new(Cell::new(false)),
+                update_notice: RefCell::new(None),
                 osd_editor: RefCell::new(None),
+                pick_hint: RefCell::new(None),
                 display_engine: display_engine.clone(),
                 displays: displays.clone(),
                 display_error: display_error.clone(),
                 flyout_frame: Rc::new(Cell::new(None)),
                 mute_override: Rc::new(RefCell::new(HashMap::new())),
                 brightness_override: Rc::new(RefCell::new(HashMap::new())),
+                link_info: Rc::new(RefCell::new(None)),
             };
             cx.set_global(state);
+
+            // 更新用的代理：配置里填了就先设上（只有更新会联网，设在这里就够了；
+            // 设置页改完会立刻再设一次）。
+            {
+                let proxy = cx
+                    .global::<AppState>()
+                    .config
+                    .borrow()
+                    .get()
+                    .proxy_address();
+                crate::platform::http::set_proxy(&proxy);
+            }
 
             // 空闲时把工作集还给系统（见 `platform::memory`）。
             //
@@ -573,6 +614,74 @@ pub fn run(
                 }
             })
             .detach();
+
+            // WiFi / 蓝牙连接信息：面板的悬停卡片和托盘提示共用这一份。
+            //
+            // 12 秒一轮。为什么这么慢：要枚举网络配置和已连接蓝牙设备（几十到几百
+            // 毫秒），不能跟着音量快照 30Hz 走。读到变化、并且托盘模板里确实写了
+            // `{wifi}` / `{bt}` 这类变量时，才去把托盘提示刷一遍。
+            cx.spawn(async move |cx| {
+                loop {
+                    let (tx, rx) = async_channel::unbounded();
+                    std::thread::spawn(move || {
+                        let _ = tx.try_send(crate::platform::radio::link_info());
+                    });
+                    if let Ok(info) = rx.recv().await {
+                        cx.update(|cx| {
+                            let changed = {
+                                let state = cx.global::<AppState>();
+                                let mut slot = state.link_info.borrow_mut();
+                                let changed = slot.as_ref() != Some(&info);
+                                *slot = Some(info);
+                                changed
+                            };
+                            if changed {
+                                let used = cx
+                                    .global::<AppState>()
+                                    .config
+                                    .borrow()
+                                    .get()
+                                    .tooltip
+                                    .wants_link_info();
+                                if used {
+                                    // 托盘提示是写在图标上的：`update` 内部按音量 /
+                                    // 图标哈希判重，音量没变就只换提示文字。
+                                    refresh_tray_icon(cx);
+                                } else {
+                                    // 模板没用这些变量，面板悬停卡片可能正开着。
+                                    cx.refresh_windows();
+                                }
+                            }
+                        });
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(12))
+                        .await;
+                }
+            })
+            .detach();
+
+            // 自动检查更新（默认关，得用户自己在「关于」里打开）。
+            //
+            // 启动 12 秒后才查第一次：启动那几秒在枚举设备、建窗口、拉托盘图标，
+            // 别在这时候再占一条网络连接。之后每 12 小时一次 —— 常驻程序跑一天
+            // 最多查两次，GitHub 的匿名额度（60 次/小时）绰绰有余。
+            //
+            // 查到新版本也只是弹一张卡（`UpdateNotice`）：点「更新」才下载替换。
+            if cx.global::<AppState>().config.borrow().get().check_updates {
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(12))
+                        .await;
+                    loop {
+                        let _ = cx.update(|cx| check_updates(cx, None));
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(12 * 60 * 60))
+                            .await;
+                    }
+                })
+                .detach();
+            }
 
             // 动态托盘的驱动循环。
             //
@@ -696,6 +805,7 @@ pub fn run(
                     let view = cx.new(|cx| {
                         let mute_override = cx.global::<AppState>().mute_override.clone();
                         let displays = cx.global::<AppState>().displays.clone();
+                        let display_engine = cx.global::<AppState>().display_engine.clone();
                         let mut flyout = Flyout::new(
                             initial_snapshot.clone(),
                             config.clone(),
@@ -703,6 +813,7 @@ pub fn run(
                             mute_override,
                             cx.focus_handle(),
                             displays,
+                            display_engine,
                         );
                         flyout.on_open_settings =
                             Some(Rc::new(|_window: &mut gpui::Window, cx: &mut App| {
@@ -743,6 +854,137 @@ pub fn run(
                         flyout.sync_brightness_embed(cx);
                     });
                 });
+            }
+
+            // 拖包更新用的投放框：同样隐藏创建。
+            //
+            // 摆位不靠创建时给的 bounds —— 每次露头都由 `UpdateDrop::place` 按
+            // 光标所在的显示器 + 任务栏在哪条边重算一遍；这里的坐标只是让它有个
+            // 合法的初始矩形（0 宽高的窗口在 DWM 里合成行为很怪）。
+            let update_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(300.), px(128.)),
+                ))),
+                kind: WindowKind::PopUp,
+                display_id: primary_id,
+                titlebar: Some(TitlebarOptions {
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_decorations: Some(WindowDecorations::Client),
+                // 关键：绝不能拿焦点。拖放期间窗口一被激活，OLE 的拖放会话当场取消
+                // （`IDropTarget::Drop` 永远不会来），表现就是「框弹出来但拖不进去」。
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_min_size: Some(size(px(72.), px(60.))),
+                ..Default::default()
+            };
+            let update_entity = match cx.open_window(update_options, move |window, cx| {
+                platform::configure_popup(window);
+                platform::set_opacity(window, 0.0);
+                window.refresh();
+                let busy = cx.global::<AppState>().update_busy.clone();
+                let lang = cx.global::<AppState>().config.borrow().get().language;
+                cx.new(|_| crate::windows::UpdateDrop::new(lang, busy))
+            }) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    eprintln!("无法创建更新投放框：{error}");
+                    return;
+                }
+            };
+            cx.global::<AppState>()
+                .update_drop
+                .borrow_mut()
+                .replace(update_entity);
+
+            // 「发现新版本」提示卡：同样隐藏创建，等真的查到新版本才露头。
+            //
+            // 它要接鼠标（更新 / 稍后两个按钮），所以和投放框不同 —— `focus: false`
+            // 只是「别抢焦点」；用户点上去时系统照样把它激活（`configure_popup` 摘掉了
+            // `WS_EX_NOACTIVATE`）。
+            let notice_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(340.), px(152.)),
+                ))),
+                kind: WindowKind::PopUp,
+                display_id: primary_id,
+                titlebar: Some(TitlebarOptions {
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_decorations: Some(WindowDecorations::Client),
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_min_size: Some(size(px(72.), px(60.))),
+                ..Default::default()
+            };
+            match cx.open_window(notice_options, move |window, cx| {
+                platform::configure_popup(window);
+                platform::set_opacity(window, 0.0);
+                window.refresh();
+                let lang = cx.global::<AppState>().config.borrow().get().language;
+                cx.new(|_| crate::windows::UpdateNotice::new(lang))
+            }) {
+                Ok(handle) => {
+                    cx.global::<AppState>()
+                        .update_notice
+                        .borrow_mut()
+                        .replace(handle);
+                }
+                Err(error) => eprintln!("无法创建更新提示卡：{error}"),
+            }
+
+            // 拖拽拾取的状态卡：黑名单页「拖动到要禁用的窗口上」期间跟着光标浮着。
+            //
+            // 一套两件事：纯展示（`configure_osd` + 整窗穿透）不抢命中测试，
+            // 也不抢前台 —— 拖到浏览器 / 游戏上时，前台一变拾取目标就跟着变。
+            let hint_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(268.), px(62.)),
+                ))),
+                kind: WindowKind::PopUp,
+                display_id: primary_id,
+                titlebar: Some(TitlebarOptions {
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_decorations: Some(WindowDecorations::Client),
+                focus: false,
+                show: false,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_min_size: Some(size(px(80.), px(30.))),
+                ..Default::default()
+            };
+            match cx.open_window(hint_options, move |window, cx| {
+                platform::configure_osd(window);
+                platform::set_click_through(window, true);
+                platform::set_opacity(window, 0.0);
+                window.refresh();
+                let lang = cx.global::<AppState>().config.borrow().get().language;
+                cx.new(|_| crate::windows::PickHint::new(lang))
+            }) {
+                Ok(handle) => {
+                    cx.global::<AppState>()
+                        .pick_hint
+                        .borrow_mut()
+                        .replace(handle);
+                }
+                Err(error) => eprintln!("无法创建拾取状态卡：{error}"),
             }
 
             // 托盘右键菜单（「跟随主题」那版）：同样隐藏创建，每次右键按光标位置摆好再露头。
@@ -913,7 +1155,10 @@ pub fn run(
                         } else {
                             device.volume
                         };
-                        let facts = tooltip_facts(&snapshot, &cfg, &device);
+                        // 连接信息由后台那条 12 秒的循环更新，这里只读缓存。
+                        let link = cx
+                            .update(|cx| cx.global::<AppState>().link_info.borrow().clone());
+                        let facts = tooltip_facts(&snapshot, &cfg, &device, link.as_ref());
                         let number = number_style(&cfg);
                         tray.update(&TrayUpdate {
                             volume: device.volume,
@@ -965,8 +1210,10 @@ pub fn run(
             cx.spawn(async move |cx| {
                 while let Ok(event) = display_events.recv().await {
                     cx.update(|cx| {
-                        let handle = {
+                        let (handle, count_changed, value_changed) = {
                             let state = cx.global::<AppState>();
+                            let before = adjustable_count(&state.displays.borrow());
+                            let mut value_changed = false;
                             match event {
                                 DisplayEvent::Monitors(mut list) => {
                                     // 刚写下去的目标还没落地时，回读报的是上一档：
@@ -983,6 +1230,25 @@ pub fn run(
                                             }
                                         }
                                     }
+                                    // 面板开着期间会按秒轮询重读（显示器按键 / 别的软件
+                                    // 改的亮度只能这么发现）。**值没变就别重画** ——
+                                    // 每轮都标脏等于让面板一直闪着重绘。
+                                    value_changed = *state.displays.borrow() != list;
+                                    if crate::platform::hotkey::trace_enabled() {
+                                        let line = list
+                                            .iter()
+                                            .map(|info| {
+                                                format!(
+                                                    "{}={:?}",
+                                                    info.key, info.brightness
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        crate::platform::hotkey::trace(&format!(
+                                            "DisplayEvent 到泵：{line} 变了={value_changed}"
+                                        ));
+                                    }
                                     *state.displays.borrow_mut() = list;
                                     *state.display_error.borrow_mut() = None;
                                 }
@@ -990,10 +1256,51 @@ pub fn run(
                                     *state.display_error.borrow_mut() = Some(error);
                                 }
                             }
-                            state.brightness.borrow().clone()
+                            let after = adjustable_count(&state.displays.borrow());
+                            (
+                                state.brightness.borrow().clone(),
+                                before != after,
+                                value_changed,
+                            )
                         };
-                        if let Some(handle) = handle {
-                            let _ = handle.update(cx, |_, _, cx| cx.notify());
+                        if value_changed {
+                            if let Some(handle) = handle {
+                                let _ = handle.update(cx, |_, _, cx| cx.notify());
+                            }
+                        }
+                        // 融合亮度块是**另一个 entity**（挂在音量面板里），读的是同一份
+                        // `displays`，但不给它标脏就一帧都不重画 —— 用户看到的是
+                        // 「用显示器按键 / 别的软件调了亮度，面板里的刻度不动」。
+                        // 以前只在「能调的屏多一台少一台」时才走下面那条重排，值变了
+                        // 这条路上没人通知它。独立窗口上面已经标脏了，这里补融合的那份。
+                        if value_changed {
+                            let flyout_handle = cx.global::<AppState>().flyout.borrow().clone();
+                            if let Some(handle) = flyout_handle {
+                                let _ = handle.update(cx, |flyout, window, cx| {
+                                    flyout.notify_brightness_embed(cx);
+                                    if flyout.is_visible() {
+                                        window.refresh();
+                                    }
+                                });
+                            }
+                        }
+                        // 能调的屏多了一台 / 少了一台：音量面板里那块融合亮度要跟着
+                        // 挂上 / 摘下。开机那阵子 DDC/CI 还没通，第一次扫出来是空的，
+                        // 面板里就没有亮度条；等显示器醒了这条事件才到 —— 这里不重挂
+                        // 的话，用户得把面板收起来再弹一次（甚至重启程序）才看得见。
+                        if count_changed {
+                            refresh_merged_brightness(cx);
+                        }
+                        // 本地预览（拖滑条 / 点预设）到期：交还给真实回读。每轮回读
+                        // 事件都问一次，没到期就什么都不做。
+                        {
+                            let flyout_handle =
+                                cx.global::<AppState>().flyout.borrow().clone();
+                            if let Some(handle) = flyout_handle {
+                                let _ = handle.update(cx, |flyout, _, cx| {
+                                    flyout.settle_brightness_embed(cx);
+                                });
+                            }
                         }
                     });
                 }
@@ -2521,7 +2828,12 @@ fn adjust_app_volume(cx: &mut App, direction: f32) {
         request
     });
     if (next - display).abs() > 0.0001 {
-        crate::platform::sound::step(&cfg, crate::config::VolumeGesture::AppHotkey);
+        // 和面板里拖应用滑条一个口径：响度跟着这个应用的新音量走。
+        crate::platform::sound::step_app(
+            &cfg,
+            crate::config::VolumeGesture::AppHotkey,
+            volume,
+        );
     }
 }
 
@@ -2553,7 +2865,7 @@ fn restart_app(cx: &mut App) {
 ///
 /// 该由 Drop 干的那几件事，这里显式做掉：摘托盘图标。其余（配置、钩子、窗口、
 /// 单实例锁）本来就是立刻生效或者随进程结束由系统回收的。
-fn quit_now(cx: &mut App) -> ! {
+pub fn quit_now(cx: &mut App) -> ! {
     if let Some(state) = cx.try_global::<AppState>() {
         state.tray.remove();
     }
@@ -2561,6 +2873,194 @@ fn quit_now(cx: &mut App) -> ! {
     // 接管线程的 `close()` 根本没机会执行。
     crate::audio::boost::release_all();
     std::process::exit(0)
+}
+
+/// 拖包更新时的退场：换文件的脚本已经起来了，这里只管把该还的还掉再走。
+///
+/// 和 [`quit_now`] 的区别只有一处用途上的侧重 —— 更新包换完是要重新拉起的，
+/// 托盘图标必须摘干净，否则新实例起来前那几秒会留一个点不动的幽灵图标
+/// （Windows 的图标缓存要等下一次鼠标划过才刷新）。
+pub fn quit_for_update(cx: &mut App) -> ! {
+    quit_now(cx)
+}
+
+/// 把托盘投放框摆出来（用户按住左键往任务栏拖的时候）。
+fn show_update_drop(cx: &mut App) {
+    let existing = cx.global::<AppState>().update_drop.borrow().clone();
+    let Some(handle) = existing else {
+        return;
+    };
+    let _ = handle.update(cx, |drop, window, cx| {
+        if !drop.is_visible() {
+            drop.show(window, cx);
+        }
+    });
+}
+
+/// 收起来（松手了，或者压根没在拖）。
+fn hide_update_drop(cx: &mut App) {
+    let existing = cx.global::<AppState>().update_drop.borrow().clone();
+    let Some(handle) = existing else {
+        return;
+    };
+    let _ = handle.update(cx, |drop, window, cx| {
+        if drop.is_visible() {
+            drop.hide(window, cx);
+        }
+    });
+}
+
+/// 更新拾取状态卡：`Some(target)` = 露头并显示「这会儿松手会抓到谁」，
+/// `None` = 收起来。
+///
+/// 设置页那条轮询每 30ms 叫一次；内容没变时里面只挪窗口、不重画。
+pub fn show_pick_hint(cx: &mut App, target: Option<crate::windows::pick_hint::Target>) {
+    let existing = cx.global::<AppState>().pick_hint.borrow().clone();
+    let Some(handle) = existing else {
+        return;
+    };
+    let _ = handle.update(cx, |hint, window, cx| match target {
+        Some(target) => hint.set_target(target, window, cx),
+        None => hint.hide(window, cx),
+    });
+}
+
+/// 把升级包交给投放卡去装（菜单「安装升级包」的落点）。
+fn accept_update_drop(cx: &mut App, paths: &[PathBuf]) {
+    let existing = cx.global::<AppState>().update_drop.borrow().clone();
+    let Some(handle) = existing else {
+        return;
+    };
+    let _ = handle.update(cx, |drop, window, cx| {
+        // 这条消息可能在框还没露头的时候就到了（比如拖放源直接投到窗口上），
+        // 先把框摆出来，用户才看得到「正在更新」。
+        if !drop.is_visible() {
+            drop.show(window, cx);
+        }
+        drop.accept(paths, window, cx);
+    });
+}
+
+/// 查一次更新（`source` 为空 = 自动挑：先 Gitee 再 GitHub）。
+///
+/// 网络在主线程上是不能等的（WinHTTP 一卡就是几秒），所以整段丢进
+/// `std::thread::spawn`，结果经 `async_channel` 回到 UI 线程再落到
+/// [`crate::update::CheckState`] 里 —— 设置页和提示卡都读那一份。
+pub fn check_updates(cx: &mut App, source: Option<crate::update::Source>) {
+    use crate::update::{self, CheckState};
+
+    // 正在查就别叠加：连点两下「检测」不该发两次请求。
+    if matches!(update::state(), CheckState::Checking) {
+        return;
+    }
+    // 这一轮查之前的结论。自动检测失败时原样留着 —— 上一轮已经查到新版本，
+    // 这一轮没连上网，不该把「有新版本」这件事（和关于上那个红点）抹掉。
+    let before = update::state();
+    update::set_state(CheckState::Checking);
+    // 这里刻意不通知设置窗口：检测是从设置页的点击回调里进来的，
+    // 在自己的事件处理里再 `update` 同一扇窗口会撞上重入。调用方自己
+    // （`window.refresh()`）刷一帧就够了，查完那次通知走的是后台任务，安全。
+
+    let proxy = {
+        let state = cx.global::<AppState>();
+        let config = state.config.borrow();
+        config.get().proxy_address()
+    };
+    // 代理是全局的（只有更新会联网），每次查之前同步一次，改了设置立刻生效。
+    crate::platform::http::set_proxy(&proxy);
+
+    let (tx, rx) = async_channel::bounded::<Result<update::Checked, update::CheckError>>(1);
+    std::thread::spawn(move || {
+        let result = match source {
+            Some(source) => update::check(source),
+            None => update::auto(),
+        };
+        let _ = tx.send_blocking(result);
+    });
+    cx.spawn(async move |cx| {
+        let Ok(result) = rx.recv().await else {
+            return;
+        };
+        let _ = cx.update(|cx| finish_check_updates(cx, result, source.is_some(), before));
+    })
+    .detach();
+}
+
+/// 检查回来的落点。
+///
+/// 「弹不弹卡」只看是不是用户自己点的那一次：
+///
+/// - 用户点的「检测」→ 查到就弹那张卡，就是他想看的结果；
+/// - 自动检测（启动后一次、之后每 12 小时，以及刚打开开关时的那一次）→ **只**在
+///   设置左下角「关于」上点一个红点，不弹卡、不抢焦点。常驻程序开机就往屏幕上
+///   拍一张条，比不提醒更烦。
+fn finish_check_updates(
+    cx: &mut App,
+    result: Result<crate::update::Checked, crate::update::CheckError>,
+    manual: bool,
+    before: crate::update::CheckState,
+) {
+    use crate::update::{self, CheckState};
+
+    match result {
+        Ok(checked) => match checked.release {
+            Some(release) => {
+                update::set_state(CheckState::Available(release.clone()));
+                if manual {
+                    show_update_notice(cx, release);
+                } else {
+                    // 自动查到的：憋着，红点已经够表态了；用户进「关于」自己点「更新」。
+                    crate::platform::hotkey::trace(&format!(
+                        "查更新：后台查到 {}（不弹卡，关于上点红点）",
+                        release.version
+                    ));
+                }
+            }
+            None => update::set_state(CheckState::Latest(checked.source)),
+        },
+        Err(error) => {
+            // 自动检查失败不出声：机器没联网、公司网拦了 GitHub 都是常态，
+            // 每次启动弹一句「连不上」只会让人烦。用户自己点的那次才回话。
+            if manual {
+                update::set_state(CheckState::Failed(error));
+            } else {
+                update::set_state(before);
+            }
+        }
+    }
+    notify_settings(cx);
+}
+
+/// 把「发现新版本」那张卡摆到托盘旁边。
+pub fn show_update_notice(cx: &mut App, release: crate::update::Release) {
+    let existing = cx.global::<AppState>().update_notice.borrow().clone();
+    let Some(handle) = existing else {
+        return;
+    };
+    let _ = handle.update(cx, |notice, window, cx| {
+        notice.prompt(release, window, cx);
+    });
+}
+
+/// 把「发现新版本」那张卡重新露出来（后台下载完、或者失败要报原因时）。
+///
+/// 和 [`show_update_notice`] 的区别：那个会重新定位 + 淡入，这个是「原来那张卡
+/// 只是在后台，现在把结果端给你看」，位置不动。
+pub fn reveal_update_notice(cx: &mut App) {
+    let existing = cx.global::<AppState>().update_notice.borrow().clone();
+    let Some(handle) = existing else {
+        return;
+    };
+    let _ = handle.update(cx, |notice, window, cx| notice.reveal(window, cx));
+}
+
+/// 让设置窗口重画（更新状态变了，关于页那行字要跟着变）。
+fn notify_settings(cx: &mut App) {
+    let existing = cx.global::<AppState>().settings.borrow().clone();
+    let Some(handle) = existing else {
+        return;
+    };
+    let _ = handle.update(cx, |_, _, cx| cx.notify());
 }
 
 /// 托盘滚轮：按配置的步进调整当前默认设备音量。
@@ -2932,6 +3432,11 @@ pub(crate) fn tray_action_label(lang: Lang, id: &str) -> Option<&'static str> {
         "sound-settings" => lang.pick("声音设置", "Sound settings"),
         "apps-volume" => lang.pick("音量合成器", "Volume mixer"),
         "restart" => lang.pick("重启", "Restart"),
+        // 「关于」= 设置页最后一页（版本号 / 检查更新 / 仓库），不是另开一扇窗。
+        "about" => lang.pick("关于", "About"),
+        // 剪贴板里有升级包时才出现在菜单顶部（见 `build_tray_menu`）。
+        // 名字带上文件名太长了，菜单里留短一点，具体包名在卡片上显示。
+        "install-clipboard-package" => lang.pick("安装升级包", "Install update package"),
         _ => return None,
     })
 }
@@ -2944,6 +3449,21 @@ pub(crate) fn tray_action_label(lang: Lang, id: &str) -> Option<&'static str> {
 /// - 分隔线就是配置里的 `separator` 条目：插了几条就是几条，渲染时不再自动补。
 fn build_tray_menu(lang: Lang, devices: &[crate::audio::DeviceInfo], config: &Config) -> Menu {
     let menu = Menu::new();
+
+    // 剪贴板里有升级包就顶一条「安装升级包」+ 分隔线。
+    //
+    // 放在最上面是因为它是**这一次**的操作（用户刚复制完包、正要装），
+    // 而下面那些是常年都在的开关。没有包时这一条完全不出现，菜单和以前一样。
+    if crate::windows::update_drop::pending_package().is_some() {
+        let item = MenuItem::with_id(
+            "install-clipboard-package",
+            tray_action_label(lang, "install-clipboard-package").unwrap_or("Install update package"),
+            true,
+            None,
+        );
+        let _ = menu.append(&item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+    }
 
     for node in &config.tray_menu.root {
         if !node.visible {
@@ -3225,6 +3745,15 @@ pub(crate) fn run_menu_action(cx: &mut App, id: &str) {
         "settings" => open_settings(cx),
         "quit" => quit_now(cx),
         "restart" => restart_app(cx),
+        // 和设置页左下角那块 ⓘ 走同一个落点：直接翻到「关于」页。
+        "about" => open_settings_about(cx),
+        // 菜单里那条「安装升级包」：把剪贴板里那个包交给投放框走正常流程
+        // （解包 → 校验和 → 版本比较 → 落盘 → 重启都在 `accept` 里，不重复实现）。
+        "install-clipboard-package" => {
+            if let Some(path) = crate::windows::update_drop::pending_package() {
+                accept_update_drop(cx, &[path]);
+            }
+        }
         // EarTrumpet「Windows Legacy」子菜单里的系统入口。
         "legacy-mixer" => crate::platform::shell::legacy_mixer(),
         "legacy-playback" => crate::platform::shell::legacy_sound_panel("playback"),
@@ -3301,7 +3830,8 @@ pub fn refresh_tray_icon(cx: &mut App) {
     };
     let facts = {
         let snapshot = state.snapshot.borrow();
-        tooltip_facts(&snapshot, &cfg, &device)
+        let link = state.link_info.borrow().clone();
+        tooltip_facts(&snapshot, &cfg, &device, link.as_ref())
     };
     // 动态模式：画面归 60fps 的驱动循环管，这里只把状态推一帧过去。
     if matches!(cfg.tray_icon_style, TrayIconStyle::Dynamic) {
@@ -3339,6 +3869,13 @@ pub fn refresh_tray_icon(cx: &mut App) {
     });
 }
 
+/// 当前缓存的 WiFi / 蓝牙连接信息（设置页的提示预览要用同一个口径）。
+///
+/// 收 `impl AppContext`：设置页手里是 `Context<Settings>`，这里拿不到 `&App`。
+pub(crate) fn link_info_now(cx: &impl gpui::AppContext) -> Option<crate::platform::radio::LinkInfo> {
+    cx.read_global(|state: &AppState, _| state.link_info.borrow().clone())
+}
+
 /// 托盘提示里那些变量的此刻取值。
 ///
 /// 只挑面板上也看得到的东西：当前设备、读数、正在发声的应用、上限。
@@ -3348,6 +3885,7 @@ pub(crate) fn tooltip_facts(
     snapshot: &Snapshot,
     cfg: &crate::config::Config,
     device: &DeviceInfo,
+    link: Option<&crate::platform::radio::LinkInfo>,
 ) -> TooltipFacts {
     let min_db = cfg.logarithmic_min_db as f32;
     let logarithmic = cfg.use_logarithmic_volume;
@@ -3385,6 +3923,7 @@ pub(crate) fn tooltip_facts(
     } else {
         format!("{:.1} dB", amplitude_to_db(device.volume))
     };
+    let link_text = link_text(link, cfg.language);
 
     TooltipFacts {
         reading,
@@ -3412,7 +3951,143 @@ pub(crate) fn tooltip_facts(
             .limit_for(&device.id)
             .map(|_| cfg.volume_cap.percent),
         logarithmic,
+        wifi: link_text.wifi,
+        wifi_state: link_text.wifi_state,
+        wifi_ssid: link_text.wifi_ssid,
+        wifi_signal: link_text.wifi_signal,
+        wifi_ip: link_text.wifi_ip,
+        bluetooth: link_text.bluetooth,
+        bluetooth_state: link_text.bluetooth_state,
+        bt_devices: link_text.bt_devices,
+        bt_count: link_text.bt_count,
     }
+}
+
+/// 托盘提示里 WiFi / 蓝牙那几个变量的文字。
+///
+/// 两条口径：
+/// - `wifi` / `bluetooth` 是「有内容才显示」—— 没连网络 / 没连设备时是空串，
+///   模板里单独一行写 `{wifi}`，这种情况下整行会被丢掉，不占位置。
+/// - `wifi_state` / `bluetooth_state` 永远有内容（`已关闭` / `未连接` / `已连接 2 台`），
+///   想让提示稳定占一行就写它。
+struct LinkText {
+    wifi: String,
+    wifi_state: String,
+    wifi_ssid: String,
+    wifi_signal: String,
+    wifi_ip: String,
+    bluetooth: String,
+    bluetooth_state: String,
+    bt_devices: String,
+    bt_count: usize,
+}
+
+fn link_text(link: Option<&crate::platform::radio::LinkInfo>, lang: Lang) -> LinkText {
+    let zh = !lang.is_en();
+    let mut text = LinkText {
+        wifi: String::new(),
+        wifi_state: String::new(),
+        wifi_ssid: String::new(),
+        wifi_signal: String::new(),
+        wifi_ip: String::new(),
+        bluetooth: String::new(),
+        bluetooth_state: String::new(),
+        bt_devices: String::new(),
+        bt_count: 0,
+    };
+    let Some(info) = link else {
+        // 还没读到过：状态写「读取中」，摘要留空（宁可少一行，不写假数据）。
+        text.wifi_state = lang.pick("读取中", "Reading").to_string();
+        text.bluetooth_state = text.wifi_state.clone();
+        return text;
+    };
+
+    if !info.wifi_present {
+        text.wifi_state = lang.pick("无无线网卡", "No Wi-Fi adapter").to_string();
+    } else if !info.wifi_on {
+        text.wifi_state = lang.pick("已关闭", "Off").to_string();
+    } else if info.wifi.connected {
+        text.wifi_ssid = info.wifi.ssid.clone().unwrap_or_default();
+        text.wifi_signal = info
+            .wifi
+            .signal
+            .map(|bars| format!("{bars}/5"))
+            .unwrap_or_default();
+        text.wifi_ip = info.wifi.ipv4.clone().unwrap_or_default();
+        // 摘要：SSID（有信号就带上），两样都读不到就只写「已连接」。
+        let mut summary = text.wifi_ssid.clone();
+        if !text.wifi_signal.is_empty() {
+            if summary.is_empty() {
+                summary = text.wifi_signal.clone();
+            } else {
+                summary.push_str(" · ");
+                summary.push_str(&text.wifi_signal);
+            }
+        }
+        if summary.is_empty() {
+            summary = lang.pick("已连接", "Connected").to_string();
+        }
+        text.wifi_state = summary.clone();
+        text.wifi = summary;
+    } else {
+        text.wifi_state = lang.pick("未连接", "Not connected").to_string();
+    }
+
+    if !info.bt_present {
+        text.bluetooth_state = lang.pick("没有蓝牙", "No Bluetooth").to_string();
+    } else if !info.bt_on {
+        text.bluetooth_state = lang.pick("已关闭", "Off").to_string();
+    } else if info.bt_devices.is_empty() {
+        text.bluetooth_state = lang.pick("没有已连接的设备", "No connected devices").to_string();
+    } else {
+        text.bt_count = info.bt_devices.len();
+        text.bt_devices = join_device_names(&info.bt_devices, zh);
+        text.bluetooth_state = if zh {
+            format!("已连接 {} 台", text.bt_count)
+        } else {
+            format!("{} connected", text.bt_count)
+        };
+        text.bluetooth = text.bt_devices.clone();
+    }
+    text
+}
+
+/// 托盘提示里一次最多列多少个字符的设备名。
+///
+/// 整条提示只有 127 个 UTF-16 单元（`NOTIFYICONDATAW.szTip`），设备名一多就会把
+/// 后面的行整段挤没。与其让系统从名字中间砍一刀，不如这里就先收手、
+/// 用「等 N 台」把剩下的交代清楚。
+const BT_NAMES_BUDGET: usize = 48;
+
+/// 把已连接的蓝牙设备名拼成一行（放不下就收成「等 N 台」）。
+fn join_device_names(names: &[String], zh: bool) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    let mut shown = 0;
+    for name in names {
+        let gap = usize::from(shown > 0) * 2;
+        let cost = name.chars().count() + gap;
+        // 第一个名字无论如何都放进来：一个都不显示比截断更难看出问题。
+        if shown > 0 && used + cost > BT_NAMES_BUDGET {
+            break;
+        }
+        if shown > 0 {
+            out.push_str(", ");
+            used += 2;
+        }
+        out.push_str(name);
+        used += name.chars().count();
+        shown += 1;
+    }
+    let more = names.len() - shown;
+    if more > 0 {
+        if zh {
+            out.push_str(&format!(" 等 {more} 台"));
+        } else {
+            out.push_str(&format!(" and {more} more"));
+        }
+    }
+    out
 }
 
 /// 从配置读托盘数字图标的外观（字体 / 抗锯齿 / 三档字号宽高字距 / 底色块）。
@@ -3524,10 +4199,22 @@ fn show_flyout(cx: &mut App, from_hotkey: bool) {
 }
 
 fn open_settings(cx: &mut App) {
+    open_settings_page(cx, false);
+}
+
+/// 托盘右键「关于」：开窗后直接翻到关于页（窗已经开着就切页 + 提前台）。
+fn open_settings_about(cx: &mut App) {
+    open_settings_page(cx, true);
+}
+
+fn open_settings_page(cx: &mut App, about: bool) {
     // 设置窗口只留一个：已经开着就把它提到前台，别叠第二份。
     let existing = cx.global::<AppState>().settings.borrow().clone();
     if let Some(handle) = existing {
-        match handle.update(cx, |_, window, _| {
+        match handle.update(cx, |this, window, cx| {
+            if about {
+                this.go_about(window, cx);
+            }
             // 设置窗口是普通窗口：只提 Z 序 + 给焦点，绝不能走 TOPMOST。
             platform::raise(window);
         }) {
@@ -3546,9 +4233,11 @@ fn open_settings(cx: &mut App) {
     };
     let area = display.visible_bounds();
     let saved = cx.global::<AppState>().config.borrow().get().clone();
+    // 记住的尺寸也要按最小窗收一遍：老配置里可能存着 480×420 那种，
+    // 恢复出来是「左上角内容叠成一团」的样子（侧栏和人挤一起去）。
     let window_size = size(
-        px(saved.settings_width.clamp(480.0, 1600.0)),
-        px(saved.settings_height.clamp(420.0, 1200.0)),
+        px(saved.settings_width.clamp(MIN_WIDTH, 1600.0)),
+        px(saved.settings_height.clamp(MIN_HEIGHT, 1200.0)),
     );
     let bounds = Bounds::new(
         point(
@@ -3578,7 +4267,7 @@ fn open_settings(cx: &mut App) {
         // 要不要加 WS_MINIMIZEBOX（没有任何系统按钮会被画出来，只是让
         // 「最小化」这条路走得通）。
         is_minimizable: true,
-        window_min_size: Some(size(px(480.), px(420.))),
+        window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
         ..Default::default()
     };
 
@@ -3597,6 +4286,10 @@ fn open_settings(cx: &mut App) {
     if let Ok(handle) = &opened {
         // 改名失焦落盘：窗口切走（Alt+Tab / 点别的程序）也要存上。
         let _ = handle.update(cx, |this, window, cx| {
+            // 从托盘「关于」进来的：首帧就落在关于页，不用用户再点一下左下角。
+            if about {
+                this.go_about(window, cx);
+            }
             this.watch_rename_blur(window, cx);
             // 「保持显示」/ 预览面板都只是给设置页看的：窗口关掉就一起收走。
             this.watch_preview_release(window, cx);
@@ -3625,6 +4318,114 @@ mod tests {
         release_hold_slot, resolve_brightness,
     };
     use std::{collections::HashMap, time::{Duration, Instant}};
+
+    /// 托盘提示里的 WiFi / 蓝牙文字：摘要只在「真有连接」时给，状态永远有字。
+    #[test]
+    fn link_text_summarizes_the_connection() {
+        use super::link_text;
+        use crate::i18n::Lang;
+        use crate::platform::radio::{LinkInfo, WifiLink};
+
+        let mut info = LinkInfo {
+            wifi_present: true,
+            wifi_on: true,
+            bt_present: true,
+            bt_on: true,
+            ..LinkInfo::default()
+        };
+        info.wifi = WifiLink {
+            connected: true,
+            ssid: Some("Office 5G".to_string()),
+            signal: Some(4),
+            ipv4: Some("192.168.1.7".to_string()),
+        };
+        info.bt_devices = vec!["MX Master 3S".to_string()];
+        let text = link_text(Some(&info), Lang::Zh);
+        assert_eq!(text.wifi, "Office 5G · 4/5", "摘要要带上信号");
+        assert_eq!(text.wifi_ssid, "Office 5G");
+        assert_eq!(text.wifi_signal, "4/5");
+        assert_eq!(text.wifi_ip, "192.168.1.7");
+        assert_eq!(text.bt_count, 1);
+        assert_eq!(text.bluetooth, "MX Master 3S");
+        assert_eq!(text.bluetooth_state, "已连接 1 台");
+
+        // 都关着：摘要留空（模板里单独一行会被丢掉），状态写「Off」。
+        let off = LinkInfo {
+            wifi_present: true,
+            bt_present: true,
+            ..LinkInfo::default()
+        };
+        let text = link_text(Some(&off), Lang::En);
+        assert_eq!(text.wifi, "");
+        assert_eq!(text.wifi_state, "Off");
+        assert_eq!(text.bluetooth, "");
+        assert_eq!(text.bluetooth_state, "Off");
+
+        // 还没读到：不能冒充「已关闭」。
+        let text = link_text(None, Lang::En);
+        assert_eq!(text.wifi_state, "Reading");
+        assert_eq!(text.bluetooth_state, "Reading");
+        assert_eq!(text.wifi, "");
+    }
+
+    /// 设备名太多时收成「等 N 台」：szTip 只有 127 个单元，硬塞会被系统从名字中间砍断。
+    #[test]
+    fn bluetooth_names_stop_before_the_tooltip_runs_out() {
+        use super::join_device_names;
+
+        let short = vec!["MX Master 3S".to_string(), "WH-1000XM5".to_string()];
+        assert_eq!(join_device_names(&short, true), "MX Master 3S, WH-1000XM5");
+
+        let many = vec![
+            "MX Master 3S".to_string(),
+            "WH-1000XM5".to_string(),
+            "BadPodsPro - Find My".to_string(),
+            "Xbox Wireless Controller".to_string(),
+        ];
+        let text = join_device_names(&many, true);
+        assert_eq!(
+            text,
+            "MX Master 3S, WH-1000XM5, BadPodsPro - Find My 等 1 台"
+        );
+        assert!(text.chars().count() < 64);
+
+        // 单个名字再长也得整条放进来：一个都不显示反而看不出哪里坏了。
+        let one = vec!["A Very Long Device Name That Goes On And On And On".to_string()];
+        assert_eq!(join_device_names(&one, false), "A Very Long Device Name That Goes On And On And On");
+    }
+
+    /// 截断不许把设备名劈成两半：落在逗号上收尾更像个正常提示。
+    #[test]
+    fn tooltip_cut_falls_on_a_separator() {
+        let names = format!("MX Master 3S, {}", "Z".repeat(120));
+        let cut = crate::tray::clamp_for_test(&names, 40);
+        assert_eq!(cut, "MX Master 3S…");
+    }
+
+    /// 默认菜单里每一项都得有标签和图标：缺一个，弹出来就是一行空白或一个空图标位
+    /// （`devices` 是动态块，走另一条路，不在张表里）。
+    #[test]
+    fn every_default_menu_action_has_label_and_icon() {
+        let menu = crate::config::TrayMenuConfig::default();
+        for node in &menu.root {
+            if node.is_separator() || node.id == "devices" {
+                continue;
+            }
+            for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+                assert!(
+                    super::tray_action_label(lang, &node.id).is_some(),
+                    "{} 在 {:?} 下没有标签",
+                    node.id,
+                    lang
+                );
+            }
+            assert!(
+                crate::windows::tray_menu::action_icon(&node.id).is_some(),
+                "{} 没有配图标",
+                node.id
+            );
+        }
+    }
 
     fn note(want: u32, age: Duration) -> BrightnessNote {
         BrightnessNote {

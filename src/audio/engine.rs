@@ -43,6 +43,14 @@ const TICK_HIDDEN: Duration = Duration::from_millis(500);
 /// 会话列表重扫间隔。可见时压得比较短，新开始播放的应用能马上出现在面板里。
 const SESSION_SCAN_VISIBLE: Duration = Duration::from_millis(400);
 const SESSION_SCAN_HIDDEN: Duration = Duration::from_millis(2500);
+/// 响度均衡开着、面板又没开时的重扫间隔。
+///
+/// 均衡是「先发现会话，才接得住它」：一次扫描最坏要等 [`SESSION_SCAN_HIDDEN`]，
+/// 那 2.5 秒里新开始播放的应用还按自己 100% 的音量在响（素材本来就响的话
+/// 混音器里是削顶的）。接管流本身只要 0.3 秒（实测 open 40ms + settle 226ms），
+/// 所以把这一段压到 500ms —— 代价是每半秒一次会话枚举，面板开着时本来就是
+/// 400ms 一次，同一个量级。
+const SESSION_SCAN_LOUDNESS: Duration = Duration::from_millis(500);
 /// 设备枚举刷新间隔。
 const DEVICE_SCAN_VISIBLE: Duration = Duration::from_millis(4000);
 const DEVICE_SCAN_HIDDEN: Duration = Duration::from_millis(8000);
@@ -70,9 +78,10 @@ fn short_key(key: &str) -> &str {
 
 /// 响度均衡开着时的采样间隔。
 ///
-/// 15ms 一拍，一拍最多走一块（插件一块 26ms）。不能跟着面板的可视状态走：
-/// AGC 的步进是按块算的，拍子一变慢，音量就变成一格一格跳 ——
-/// 而且面板关着的时候声音一样要均衡。
+/// 15ms 一拍：这一拍只用来「看一眼这个应用出没出声、要不要开 / 拆接管流」。
+/// 增益本身不在这里算 —— 它全在接管流里的 `Normalizer` 手上，按 2048 帧一块走
+/// （48k 下 43ms 一格），跟这个拍子无关，所以拍子慢下来也不会让音量一格格跳。
+/// 面板关着的时候声音一样要均衡，所以它也不能跟着面板的可视状态走。
 const LOUDNESS_TICK: Duration = Duration::from_millis(crate::config::LoudnessConfig::TICK_MS as u64);
 
 /// 等接管线程「已退出接管」回报的最长时间。
@@ -81,197 +90,71 @@ const LOUDNESS_TICK: Duration = Duration::from_millis(crate::config::LoudnessCon
 /// 就是回报丢了，硬放行 —— 卡在表里的 pid 会让那个应用再也调不动。
 const RELEASE_TIMEOUT: Duration = Duration::from_millis(600);
 
-/// 一个会话的 AGC 状态（TomSteady 那套）。
+/// 同一条端点上的几路接管流共用一份总电平。
 ///
-/// 照 `dsp_tom.dll` v1.4 的 NQ 主循环（`0x10001DD0` 起）：
+/// 每路接管流都按目标满幅输出的话，两条在混音器里叠起来就是两倍 —— 混音器
+/// 没有余量，直接削顶，听感是「开了响度均衡，声音又破又炸」。所以几路一起时
+/// 必须把各自的目标收一点。
 ///
-/// 1. 把这一块乘上当前增益，量出乘完之后的峰值；
-/// 2. 超过目标峰值 → 投一票「往下」，降到 7 票时减一格；
-/// 3. 不到目标峰值 → 投一票「往上」，到 8 票时加一格；连续加 128 块之后
-///    一次加「级别」格（安静素材不用等半分钟才抬起来）。
+/// # 按能量（`1/√n`）收，不按线性（`1/n`）收
 ///
-/// 插件里那张「预测器」表（`0x100052f8`，初值 0x07，每块 ±1，8 上 7 下）
-/// 稳态下等价于一个 0..15 的滞回计数器，这里就用计数器表示。
+/// 以前是 `room × 0.94 / 路数`（线性平均），那是**假设所有路都同相到峰值**才
+/// 成立的算法 —— 真实内容里几乎不可能发生（两路随机音乐在采样级同相的概率是零）。
+/// 代价却实打实：两个应用一起播就各掉 6.6dB，三个掉 10dB，用户听到的是
+/// 「开了均衡，声音变得很小」。
 ///
-/// 有两处**故意偏离插件**（都是因为它跑在系统混音上，不是在 Winamp 的 DSP 链里）：
+/// 非相干信号叠加的是**功率**，所以按 `1/√n` 收就够：
 ///
-/// - 静音块不参与投票（插件会照样加，于是间隙里把增益堆满，下一句就是爆音）；
-/// - 超过防削顶线时直接按比例压到目标，而不是「减一格」——
-///   一格只有 3%，从 8 倍降下来要好几秒，那几秒全是削顶失真。
-#[derive(Default)]
-struct Steady {
-    /// 当前增益（插件里的「filter volume」）。1.0 = 原样。
-    gain: f32,
-    /// 投票（0..15）。插件的表初值是 7，判决线 8 上 7 下。
-    votes: i32,
-    /// 连续抬升的块数，满 [`LoudnessConfig::FAST_AFTER`] 之后步长乘级别。
-    rising: u32,
-    /// 攒着还没凑够一块的毫秒。
-    accum: f32,
-    /// 这一块里采到过的**最大**峰值。
-    ///
-    /// 插件在 DSP 里看的是块内每一个样本，它量的天然就是块峰值。我们只能
-    /// 15ms 读一次 `GetPeakValue`，一块 26ms 里只看得到两个瞬时值 ——
-    /// 视频里的枪声、鼓点、音效比 15ms 还短，采样点全落在缝隙里就漏掉了。
-    /// 实测（DOpus 播视频，level 20 / target 0.2）：meter 报 0.15，实际输出
-    /// 峰值到 0.76，隔几秒就顶一次削顶 —— 用户听到的「隔几秒炸一下」。
-    /// 所以一块之内要取最大值，而不是拿最后一拍的瞬时值代表整块。
-    block_peak: f32,
-    /// 是否已经初始化过（`Default` 里的 0 增益不是合法的起点）。
-    started: bool,
-}
-
-impl Steady {
-    fn reset(&mut self) {
-        *self = Self {
-            gain: 1.0,
-            votes: crate::config::LoudnessConfig::VOTE_DOWN,
-            rising: 0,
-            accum: 0.0,
-            block_peak: 0.0,
-            started: true,
-        };
-    }
-
-    /// 接管流中途断了：把增益夹回 1.0 以内再接着算。
-    ///
-    /// 不能直接 [`Self::reset`] 到 1.0 —— 那等于把刚压下去的增益又抬满
-    /// （大动态那一下会二次爆）。夹到 1.0 之后 AGC 立刻按「超目标」往下压，
-    /// 走的是写会话音量那条路，几十毫秒就能回到目标。
-    fn hold(&mut self, config: &crate::config::LoudnessConfig) {
-        if !self.started {
-            self.reset();
-        }
-        self.gain = self.gain.clamp(config.step(), 1.0);
-        self.votes = crate::config::LoudnessConfig::VOTE_DOWN;
-        self.rising = 0;
-    }
-
-    /// 喂一拍（15ms）的峰值，返回这一拍的增益。
-    ///
-    /// `peak` 是会话电平表读到的**音量之前**的峰值（实测见 `boost` 模块），
-    /// 所以「乘完增益之后」就是 `peak * gain` —— 跟插件量的是同一个位置。
-    fn push(&mut self, peak: f32, config: &crate::config::LoudnessConfig, elapsed_ms: f32) -> f32 {
-        if !self.started {
-            self.reset();
-        }
-        // 一块之内的峰值取最大（见 `block_peak` 的说明）。
-        self.block_peak = self.block_peak.max(peak);
-        self.accum += elapsed_ms;
-        let block = crate::config::LoudnessConfig::BLOCK_MS as f32;
-        // 一拍最多走一块（TICK_MS < BLOCK_MS）；卡顿之后补算，但别一次补几百块。
-        let mut budget = 8;
-        while self.accum >= block && budget > 0 {
-            self.accum -= block;
-            let block_peak = std::mem::take(&mut self.block_peak);
-            self.step(block_peak, config);
-            budget -= 1;
-        }
-        if budget == 0 {
-            self.accum = 0.0;
-        }
-        self.gain
-    }
-
-    fn step(&mut self, peak: f32, config: &crate::config::LoudnessConfig) {
-        use crate::config::LoudnessConfig as C;
-        let target = config.target();
-        let level = config.smoothness.clamp(1, 10) as f32;
-        let step = config.step();
-
-        // 静音块：既不涨也不降，直接跳过这一块。
-        //
-        // 插件里没有这条（它假设素材是连续的），但用在系统混音上必须有：
-        // 视频暂停、对话间隙、曲间空白都是「峰值 0 的块」，全都落进「不到目标」
-        // 那一支的话，增益会一路爬到上限；等真有声音时就是几倍的爆音，
-        // 而且要好几秒才压回来 —— 这正是「一开始播放突然很大声、音质很差」。
-        if peak < C::MIN_PEAK {
-            self.rising = 0;
-            return;
-        }
-
-        let out = peak * self.gain;
-        if out > C::CLIP_LEVEL {
-            // 防削顶。
-            //
-            // 插件这里是 `vol -= stepping`（一步顶「级别」格 ≈ 3%），慢得离谱：
-            // 从安静段堆起来的 8 倍降到目标要上百块（好几秒），那几秒全是
-            // 削顶失真 —— 用户说的「一开始播放突然很大声、音质很差响几百毫秒」
-            // 就是这一段。这里直接按比例压到「这一块的峰值正好等于目标」，
-            // 一块（26ms）之内收敛。尖峰过去后抬回来仍然走下面的慢路径
-            // （release 慢、attack 快，这是 AGC 该有的手感）。
-            let want = target / peak;
-            self.gain = want.min(self.gain - step * level).max(step);
-            self.votes = 0;
-            self.rising = 0;
-        } else if out > target * C::OVER_FIT {
-            // 明显超目标（`OVER_FIT` = 1.5 倍，+3.5dB）。
-            //
-            // 插件这里只投一票，8 票才降一格 —— 那是给连续的音乐写的，超目标
-            // 会连着出现几十块，投票攒得起来。视频不一样：一段对白后面接一个
-            // 26ms 的音效，超目标只出现一两块，投票还没攒够音效就过去了。
-            // 实测（DOpus 播视频、level 20）：AGC 一路把增益抬到 8 倍，音效来的
-            // 时候输出是目标的 4 倍，全靠输出端限幅器硬压 12dB —— 听感就是
-            // 「隔几秒被按一下」。所以这里补一条按比例回退：一块之内往目标走
-            // 一半（`powf(0.5)`），既不猛抽，也不会让限幅器独自扛。
-            let ratio = (target / out).clamp(0.01, 1.0);
-            self.gain = (self.gain * ratio.sqrt()).max(step);
-            self.votes = C::VOTE_DOWN;
-            self.rising = 0;
-        } else if out > target {
-            self.rising = 0;
-            self.votes = (self.votes - 1).max(0);
-            if self.votes <= C::VOTE_DOWN {
-                self.gain -= step;
-            }
-        } else {
-            self.votes = (self.votes + 1).min(C::VOTE_MAX);
-            if self.votes >= C::VOTE_UP {
-                self.rising = self.rising.saturating_add(1);
-                if self.rising >= C::FAST_AFTER {
-                    self.gain += step * level;
-                } else {
-                    self.gain += step;
-                }
-            }
-        }
-        // 插件里最小是一格，不能让增益归零（归零就再也起不来了，
-        // 而且会话音量写 0 会让 process loopback 的捕获变哑）；上限见 MAX_GAIN。
-        self.gain = self.gain.clamp(step, C::MAX_GAIN);
-    }
-}
-
-/// 同一条端点上的几路接管流共用一份总电平（`room`）。
+/// | 路数 | 线性（旧） | 能量（现在） |
+/// |---|---|---|
+/// | 1 | 0.906 | 0.906 |
+/// | 2 | 0.426 (−6.6dB) | 0.602 (−3.5dB) |
+/// | 3 | 0.284 (−10.1dB) | 0.492 (−5.3dB) |
+/// | 4 | 0.213 (−12.6dB) | 0.426 (−6.6dB) |
 ///
-/// 每路都按目标满幅输出的话，两条在混音器里叠起来就是两倍 —— 混音器没有余量，
-/// 直接削顶，听感是「开了响度均衡，声音又破又炸」。这里按**端点**分组把总和归到
-/// `room` 以内：只有一路时原样返回，几路一起响时按各自响度分配（谁响谁占得多）。
+/// 还有 `MIX_HEADROOM`（0.5dB）垫着；真撞上同相叠加时，`Normalizer` 的软拐点
+/// （`bound()`）会在下一帧把增益压下来，不会硬削 —— 这也是用 dynaudnorm 而不是
+/// 硬限幅换来的余量。
+///
+/// 为什么不按各自的响度加权：`Normalizer` 会把每一路都归到同一个目标峰值，出来
+/// 之后本来就一样响；再按「谁更响」去分额度会互相追着跑（这一路分得多 → 下一拍
+/// 量得更响 → 分得更多），是自激。
 ///
 /// 不同端点互不影响：一个应用被指到耳机、另一个在音箱时，两边各自满幅是对的。
-fn share_room(devices: &[Option<String>], wants: &[f32], room: f32) -> Vec<f32> {
-    let mut totals: HashMap<Option<String>, f32> = HashMap::new();
+fn share_room(devices: &[Option<String>], room: f32) -> Vec<f32> {
     let mut counts: HashMap<Option<String>, usize> = HashMap::new();
-    for (device, want) in devices.iter().zip(wants) {
-        *totals.entry(device.clone()).or_insert(0.0) += (*want).max(0.0);
+    for device in devices {
         *counts.entry(device.clone()).or_insert(0) += 1;
     }
     devices
         .iter()
-        .zip(wants)
-        .map(|(device, want)| {
-            // 只有一路：目标是多少就多少（target 本身已经是单路的上限）。
-            if counts.get(device).copied().unwrap_or(1) <= 1 {
-                return *want;
-            }
-            let total = totals.get(device).copied().unwrap_or(*want);
-            if total > room && total > 0.0 {
-                *want * (room / total)
+        .map(|device| {
+            let count = counts.get(device).copied().unwrap_or(1).max(1);
+            if count <= 1 {
+                // 只有一路：目标是多少就多少。
+                room
             } else {
-                *want
+                // 非相干叠加按功率算：`1/√n`，再留 0.5dB 余量。
+                room * MIX_HEADROOM / (count as f32).sqrt()
             }
         })
         .collect()
 }
+
+/// 一个应用从「静音」变成「在出声」要持续多久才算数。
+///
+/// 太短则别的应用音量会跟着跳；太长则新开的播放器要等一会儿才被均衡。
+/// 400ms 是权衡：一拍的采音间隔是 15ms，够过滤掉换气 / 过门这种停顿。
+const SOUND_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// 从「在出声」变成「静音」要持续多久才算数。
+///
+/// 比 [`SOUND_DEBOUNCE`] 长：两段音乐之间的留白、说话换气都在这量级，
+/// 判早了会让其他应用的音量来回跳。
+const SILENCE_DEBOUNCE: Duration = Duration::from_millis(1200);
+
+/// 同一台端点上有几路接管流时留的余量（0.5dB）。
+const MIX_HEADROOM: f32 = 0.94;
 
 #[derive(Debug)]
 pub enum AudioCommand {
@@ -541,26 +424,30 @@ struct AppEntry {
     /// 钳过的值会让防削顶永远以为 `out == gain`，压不下来。
     raw_peak: f32,
     state: u32,
-    /// 响度均衡的 AGC 状态。会话重建时跟着 `AppEntry` 一起搬过去。
-    steady: Steady,
     /// 这条应用的声音现在由接管流出（流建好之后一直是 true，直到均衡关掉 /
     /// 静音 / 用户手动拖了这个应用的滑条 / 流失败）。
     ///
     /// 和「增益有没有超过 1」分开记：接管期间增益可能是小于 1 的衰减，
     /// 那也需要由流来做（会话已经被压到 2%），不能靠这个数去判断要不要流。
     boost_on: bool,
-    /// 接管通路**允许输出的峰值**（`boost_on` 为 true 时有效）：
-    /// AGC 估算的「内容峰值 × 增益」，钳在目标以下。
+    /// 这一路「算不算在出声」的去抖状态（见 [`SOUND_DEBOUNCE`]）。
     ///
-    /// 只给电平、不给倍数。会话已经被压到 [`boost::ATTEN`]，那条流抓到的信号
-    /// 到底在音量之前还是之后因进程而异（乘错就是 50 倍的差），让流自己按抓到的
-    /// 真实峰值反算才不会炸（见 `boost::next_gain`）。
-    boost_cap: f32,
-    /// 这一路**平滑后**的期望输出峰值（分配总电平时用它，不用瞬时的 `raw_peak`）。
+    /// `None` = 还没稳定过；`Some(true)` = 稳定在出声；`Some(false)` = 稳定在静音。
+    sound_stable: Option<bool>,
+    /// 上一次跨过去抖阈值的时间。
+    sound_changed_at: Option<Instant>,
+    /// 接管通路**的目标峰值**（`boost_on` 为 true 时有效）：接管流里的
+    /// Normalizer 会把这个应用的声音归到这个高度。
     ///
-    /// 直接用每 15ms 的读数去分，两个应用一交替出声、`cap` 就跟着一跳一跳；
-    /// 流那边「降立即、升慢」，听感是音量被一下一下按住。这里先平滑再分。
-    boost_level: f32,
+    /// 交给 [`boost::BoostTarget::target`]，由 `Normalizer::configure` 当「目标
+    /// 峰值百分比」用。引擎**不再**自己算「该乘几倍」—— 那套两段式让引擎和流
+    /// 各算一份增益，两个回路抢同一个目标值，块与块之间就跳电平（爆音 / 高频
+    /// 重复音）。现在只有一层算法（PotPlayer 的 `CAudioNormalizer`），引擎只给
+    /// 它一个目标。
+    ///
+    /// 唯一需要引擎调整的就是「同一台设备上有几路」：几路一起进混音器会叠起来，
+    /// 按端点平分（见 [`share_room`]）。
+    boost_target: f32,
 }
 
 struct Worker {
@@ -938,12 +825,10 @@ impl Worker {
                     // 否则界面随后发来的 `SetLoudness`（关掉均衡）会拿旧值盖回去。
                     self.loudness_saved.remove(&key);
                     if let Some(app) = self.apps.iter_mut().find(|a| a.key == key) {
-                        app.steady.reset();
                         // 用户自己定的音量说了算：接管流收掉，声音回到会话那条路。
                         if app.boost_on {
                             app.boost_on = false;
-                            app.boost_cap = 0.0;
-                            app.boost_level = 0.0;
+                            app.boost_target = 0.0;
                             releasing.push(app.pid);
                         }
                     }
@@ -1098,7 +983,7 @@ impl Worker {
 
                 // 参数变化（最大放大级别 / 音量变化级别）**不重置增益**。
                 //
-                // 以前这里对所有应用 `steady.reset()`：拖一下滑条，正在接管的
+                // 以前这里还要把引擎侧 AGC 的状态清一遍：拖一下滑条，正在接管的
                 // 应用就掉回 1.0 → 触发退出接管（关流、还音量）→ 重新从 1.0 爬。
                 // 连拖几下就一路 reset 一路重开，听感就是「调着调着就不行了」。
                 // 而且新参数每块都是从 config 现算的，增益本身没有陈旧值。
@@ -1149,6 +1034,8 @@ impl Worker {
             self.last_session_scan,
             if self.visible {
                 SESSION_SCAN_VISIBLE
+            } else if self.loudness_wanted() {
+                SESSION_SCAN_LOUDNESS
             } else {
                 SESSION_SCAN_HIDDEN
             },
@@ -1182,7 +1069,6 @@ impl Worker {
                         if retry { "，冷却后再试" } else { "，本次运行不再试" }
                     );
                     self.boost_releasing.remove(&pid);
-                    let config = self.loudness;
                     let mut blocked = None;
                     for app in &mut self.apps {
                         if app.pid == pid {
@@ -1190,13 +1076,7 @@ impl Worker {
                             // `apply_loudness` 会一直走「接管中」那一支、一个字都不写，
                             // 这个应用从此再也调不动（用户说的「调着调着就不行了」）。
                             app.boost_on = false;
-                            app.boost_cap = 0.0;
-                            app.boost_level = 0.0;
-                            if retry {
-                                app.steady.hold(&config);
-                            } else {
-                                app.steady.reset();
-                            }
+                            app.boost_target = 0.0;
                             blocked = Some(app.key.clone());
                         }
                     }
@@ -1223,12 +1103,9 @@ impl Worker {
     fn sync_boost(&mut self) {
         let mut targets: Vec<BoostTarget> = Vec::new();
         for app in &self.apps {
-            // 只在真的越过 1.02 时才开流：1.0 附近那点增益不值得为它
-            // 「压原声 + 多 40ms 延迟」，听感上是白亏的。
+            // `boost_on` 是 `apply_loudness` 那一拍判好的（开着 / 没静音 / 在出声 /
+            // 以前没抓失败过），这里只负责把它换成一条目标。
             if app.is_system || !app.boost_on {
-                continue;
-            }
-            if self.boost_blocked.contains(&app.key) || self.loudness_manual.contains(&app.key) {
                 continue;
             }
             if targets.iter().any(|target| target.pid == app.pid) {
@@ -1236,7 +1113,10 @@ impl Worker {
             }
             targets.push(BoostTarget {
                 pid: app.pid,
-                cap: app.boost_cap,
+                target: app.boost_target,
+                // 音量变化级别 → 增益的定点位数（PotPlayer `sub_180F38500` 的
+                // 第 4 个参数，它构造时也是 8）。
+                shift: self.loudness.smoothness.clamp(1, 15),
                 // 会话实际挂在哪台端点，接管流就接哪台。应用被面板指到别的设备
                 // 之后必须跟着走，否则放大后的那份会留在默认设备上。
                 // 认「最后在出声的那台」（`boost_device`），别被旧设备上的 Expired 会话骗了。
@@ -1250,10 +1130,10 @@ impl Worker {
         if targets == self.boost_targets {
             return;
         }
-        if std::env::var_os("BOLUME_TRACE").is_some() {
+        if crate::platform::hotkey::trace_enabled() {
             let list: Vec<String> = targets
                 .iter()
-                .map(|t| format!("pid {} cap {:.3} dev={:?}", t.pid, t.cap, t.device))
+                .map(|t| format!("pid {} target {:.3} dev={:?}", t.pid, t.target, t.device))
                 .collect();
             crate::platform::hotkey::trace(&format!("targets [{}]", list.join(", ")));
         }
@@ -1281,9 +1161,6 @@ impl Worker {
     /// 没有账（从没接管过，或者用户手动拖过滑条）就什么都不做 —— 后者是故意的：
     /// 用户拖到哪儿就是哪儿，别再拿旧值盖回去。
     fn restore_loudness_volume(&mut self, key: &str) {
-        if let Some(app) = self.apps.iter_mut().find(|app| app.key == key) {
-            app.steady.reset();
-        }
         let Some(saved) = self.loudness_saved.remove(key) else {
             return;
         };
@@ -1303,15 +1180,22 @@ impl Worker {
         }
     }
 
-    /// 响度均衡：把每个应用的音量拉向「听起来一样响」的位置。
+    /// 响度均衡：决定每个应用要不要进接管流。
     ///
-    /// 算法是 TomSteady 的 AGC（见 [`Steady`]）。
+    /// **算法不在这里，一行都没有。** 动样本的只有接管流里的 `Normalizer`
+    /// （PotPlayer `CAudioNormalizer` 的等价实现，见 [`super::normalizer`]），
+    /// 抬和压都在它那一个积分器里。引擎只做两件事：
     ///
-    /// 通路有两条：增益 ≤ 1.0 时直接写会话音量；增益越过 1.02 就交给接管流
-    /// （WASAPI 的会话音量到不了 1.0 以上）。**接管一旦建立就一直由流承担**
-    /// ——包括增益后来掉回 1 以下的衰减段——直到均衡被关、静音、用户手动拖了
-    /// 这个应用的滑条、或者流失败。中途「掉到 1.02 以下就退出」会让流建了拆、
-    /// 拆了建，每次都要压音量/还音量/settle，听感是一连串的跳和空洞。
+    /// 1. 挑出「现在该进接管」的应用（开着、没静音、没被手动拖过、以前没抓失败过、
+    ///    而且此刻确实在出声）；
+    /// 2. 给每条流一个目标峰值（[`AppEntry::boost_target`]），同一台设备上有几路
+    ///    就按端点平分（见 [`share_room`]）。
+    ///
+    /// 为什么不再「增益 ≤ 1 时直接写会话音量」：那是第二套算法。以前引擎自己估
+    /// 一个增益写进会话音量、再让流按另一个增益缩放样本，两个回路抢同一个目标，
+    /// 增益每 15ms 变一次就是 60 多赫兹的幅度调制（用户听到的「高频重复音」），
+    /// 收敛点还会在目标两侧来回跳。现在压和抬都交给流：会话被按到 2%，
+    /// 流按 PotPlayer 的积分器自己走到目标，声音里只有一个增益。
     ///
     /// **接管期间会话音量归接管线程管，这里一个字都不许写。** 写下去就是
     /// 「原声 + 放大后的接管流」两份：听起来是回声，音量还会顶到削顶（炸）。
@@ -1322,8 +1206,7 @@ impl Worker {
             for app in &mut self.apps {
                 if app.boost_on {
                     app.boost_on = false;
-                    app.boost_cap = 0.0;
-                    app.boost_level = 0.0;
+                    app.boost_target = 0.0;
                     drops.push(app.pid);
                 }
             }
@@ -1336,46 +1219,50 @@ impl Worker {
         // 覆盖表很小（只有「跟全局不一样」的应用），拷一份免得到处借 self。
         let overrides = self.loudness_overrides.clone();
         let manual = self.loudness_manual.clone();
-        let context = GUID::zeroed();
-        let tick = crate::config::LoudnessConfig::TICK_MS as f32;
         // 循环里要收掉接管流的 pid：`self.apps` 已经可变借出去了，没法直接写
         // `boost_releasing`，先攒着，循环之后统一插。
         let mut drops: Vec<u32> = Vec::new();
 
-        // 没开调试就不再为 trace 构造字符串：这段在 15ms 的主循环里，
-        // 每拍给每个应用 `format!` 一次是白花的。
-        let tracing = std::env::var_os("BOLUME_TRACE").is_some();
+        // 哨兵文件（dist/trace.on）也要能开这一路：常驻实例是从计划任务起的，
+        // 继承不到环境变量，只认环境变量的话面板里永远看不到诊断。
+        let tracing = crate::platform::hotkey::trace_enabled();
         let mut trace_now: HashMap<String, String> = HashMap::new();
-        // 这一拍每路接管流想输出多响（下标、端点、峰值）。接管流的输出会一起进
-        // 同一台设备的混音器，所以要等全部算完再按端点分配（见循环之后那段）。
-        let mut mixes: Vec<(usize, Option<String>, f32)> = Vec::new();
+        // 这一拍要出声的接管流（下标、端点）。它们的输出会一起进同一台设备的
+        // 混音器，所以要等全部收齐再按端点分目标（见循环之后那段）。
+        let mut mixes: Vec<(usize, Option<String>)> = Vec::new();
         for (index, app) in self.apps.iter_mut().enumerate() {
             // 系统声音不参与：那是提示音，不是用户在听的内容。
             if app.is_system {
                 continue;
             }
             let on = overrides.get(&app.key).copied().unwrap_or(global.enabled);
-            // 用户刚手动拖过这个应用：这一轮别碰它（等界面把配置同步回来）。
-            if manual.contains(&app.key) {
-                if tracing {
-                    trace_now.insert(app.key.clone(), "manual-skip".into());
-                }
-                continue;
-            }
-            if !on {
-                // 关掉的那一路把 AGC 清干净：下次再开是从头开始，
-                // 而不是拿几分钟前的增益一上来就猛调。
-                app.steady.reset();
+            // 用户刚手动拖过这个应用、静音中、或者这条流以前抓不了（DRM / 独占）：
+            // 三种情况都不进接管。
+            let wanted = on
+                && !manual.contains(&app.key)
+                && !app.muted
+                && !self.boost_blocked.contains(&app.key);
+            // 没在出声就先不开流：静音的应用一直占着一条接管流，会把它的会话
+            // 音量按在 2%，用户去调音量时看到的是「拖不动」。
+            // 用**去抖之后**的「在不在出声」，不是瞬时峰值：否则一个应用短暂停顿
+            // 就会让路数变、其他应用的目标跟着跳（见 `refresh_levels` 里的说明）。
+            let sounding = app
+                .sound_stable
+                .unwrap_or(app.raw_peak >= crate::config::LoudnessConfig::MIN_PEAK);
+            let wanted = wanted && (app.boost_on || sounding);
+            if !wanted {
                 if app.boost_on {
                     app.boost_on = false;
-                    app.boost_cap = 0.0;
-                    app.boost_level = 0.0;
+                    app.boost_target = 0.0;
                     drops.push(app.pid);
+                }
+                if tracing {
+                    trace_now.insert(app.key.clone(), format!("skip pk={:.4}", app.raw_peak));
                 }
                 continue;
             }
 
-            // 第一次接管这个应用：记下它此刻的音量，取消勾选时还原到这里。
+            // 第一次进均衡：记下它此刻的音量，取消勾选时还原到这里。
             //
             // `app.level` 有可能是上一轮没还回去的 2%（进程被强杀 / 账本丢了）——
             // 那不能当成用户的音量，否则一关均衡这个应用就哑了。按「满格」记。
@@ -1388,131 +1275,36 @@ impl Worker {
                 self.loudness_saved.insert(app.key.clone(), saved);
             }
 
-            // 用户自己按的静音：把接管收掉（不然接管流会把静音绕过去），
-            // 音量也不动 —— 静音着还去改音量，用户会以为均衡把静音弄没了。
-            if app.muted {
-                if app.boost_on {
-                    app.boost_on = false;
-                    app.boost_cap = 0.0;
-                    app.boost_level = 0.0;
-                    drops.push(app.pid);
-                }
-                continue;
-            }
-
-            let gain = app.steady.push(app.raw_peak, &global, tick);
+            // 响度整条通路只有一层算法：接管流里的 `Normalizer`（PotPlayer
+            // `CAudioNormalizer` 的等价实现）。引擎不估增益、不投票、不写会话
+            // 音量 —— 抬和压都由它按块自己积分。
+            //
+            // 界面上的音量按 1.0 显示：用户设的是「满」，多出来（或压下去）的
+            // 部分由接管流做，会话音量本身归接管线程管。
+            app.boost_on = true;
+            app.level = 1.0;
+            mixes.push((
+                index,
+                app.boost_device
+                    .clone()
+                    .or_else(|| app.session_devices.first().cloned()),
+            ));
             if tracing {
                 trace_now.insert(
-                app.key.clone(),
-                format!(
-                    "pk={:.4} gain={:.3} on={} level={:.3} out={:.3}",
-                    app.raw_peak,
-                    gain,
-                    app.boost_on,
-                    app.level,
-                    app.raw_peak * gain
-                    ),
+                    app.key.clone(),
+                    format!("pk={:.4} on=true", app.raw_peak),
                 );
             }
-            if let Some(at) = self.boost_releasing.get(&app.pid).copied() {
-                if at.elapsed() < RELEASE_TIMEOUT {
-                    continue;
-                }
-                // 接管线程的回报丢了。放行比永久卡住强：再晚也就多一次的
-                // 音量写，比「这个应用永远调不动」好。
-                log::warn!("接管退出没收尾（pid {}），超时强制放行", app.pid);
-                self.boost_releasing.remove(&app.pid);
-            }
-
-            // 接管一旦建立就一直跑到「均衡被关 / 静音 / 手动拖滑条 / 流失败」为止。
-            //
-            // 以前是「增益掉回 1.02 以下就退出」，结果素材刚好在目标附近时，
-            // 增益在 1.0~1.04 之间来回摆，流就建了拆、拆了建：每一轮都要压音量、
-            // 还音量、settle，听感是一连串的音量跳和几十毫秒的空洞 ——
-            // 用户说的「调着调着就不行了」有一半是这个。
-            // 而且衰减（增益 < 1）也能由流做，会话保持 2% 就行，没必要退出来。
-            if app.boost_on {
-                app.level = 1.0;
-                // 要它输出多响 = 「内容峰值 × 增益」，先钳到目标以下；最终值等
-                // 这一拍所有流都算完再定（同一条端点上几条流会一起进混音器）。
-                //
-                // `raw_peak` 是会话电平表读的**音量之前**的峰值（见 `boost` 模块的
-                // 实测表），所以不受「会话被压到 2%」影响，乘出来的就是真实响度。
-                // 静音块（meter 读到 0）不更新：写 0 会让这一块突然断掉，听感是「咔」。
-                if app.raw_peak >= crate::config::LoudnessConfig::MIN_PEAK {
-                    let out = (app.raw_peak * gain).min(global.target());
-                    // 平滑一下再参与分配（见 `boost_level` 的说明）。
-                    app.boost_level += (out - app.boost_level) * 0.25;
-                } else {
-                    // 静音（暂停 / 曲间空白）：把额度让给别的流，别一直占着。
-                    // 一拍（15ms）缩 10%，约 300ms 让干净。
-                    app.boost_level *= 0.9;
-                }
-                mixes.push((
-                    index,
-                    app.boost_device
-                        .clone()
-                        .or_else(|| app.session_devices.first().cloned()),
-                    app.boost_level,
-                ));
-                continue;
-            }
-
-            // 越过 1.02：会话满格，多出来的交给接管流。
-            // 界面上的音量照旧按 1.0 显示：用户设的是「满」，多出来的是增益。
-            if gain >= crate::config::LoudnessConfig::BOOST_ENGAGE {
-                app.level = 1.0;
-                app.boost_on = true;
-                let out = (app.raw_peak * gain).min(global.target());
-                // 开流那一拍直接给目标值，别从 0 爬上来（头半秒会轻）。
-                app.boost_level = out;
-                mixes.push((
-                    index,
-                    app.boost_device
-                        .clone()
-                        .or_else(|| app.session_devices.first().cloned()),
-                    out,
-                ));
-                continue;
-            }
-
-            // 1.0 上下这点（1.0–1.02，0.17dB）不值得开接管流，直接按 1.0 走。
-            app.boost_cap = 0.0;
-            app.boost_level = 0.0;
-            let target = gain.min(1.0);
-            // 会话还停在被接管的位置（[`ATTEN`]）时一律不碰。
-            //
-            // 这一格是**别的实例**的接管流压下去的（多开一个进程、调试探针、
-            // 上一个实例还没退干净）。照 AGC 的目标写回 1.0，原声立刻满幅回来，
-            // 而那条接管流还在放大放同一段音频 —— 两路一起响，就是「叠加 + 炸」。
-            // 要等接管结束由它自己还原（`close()`），这里只负责别去掀它。
-            if app.level <= crate::audio::boost::ATTEN * 1.2 {
-                continue;
-            }
-            // 差得太小就别写了：每 15ms 一次 COM 写入，几百个会话会白白烧 CPU，
-            // USB / 蓝牙端点上还会让设备一直有事做。
-            if (target - app.level).abs() < 0.0005 {
-                continue;
-            }
-            let mut applied = false;
-            for volume in &app.volumes {
-                if unsafe { volume.SetMasterVolume(target, &context) }.is_ok() {
-                    applied = true;
-                }
-            }
-            if applied {
-                app.level = target;
-            }
         }
+
         // 同一条端点上的几条接管流会一起进混音器：每条都按目标满幅输出，两条
         // 叠起来就是两倍 —— 混音器里直接削顶，听感是「开了均衡反而又破又炸」。
-        // 按端点把这一拍的总和归到目标以内（见 `share_room`）。
-        // 留 0.5dB 余量给两条流之间的相位叠加。
-        let devices: Vec<Option<String>> = mixes.iter().map(|(_, device, _)| device.clone()).collect();
-        let wants: Vec<f32> = mixes.iter().map(|(_, _, level)| *level).collect();
-        let levels = share_room(&devices, &wants, global.target() * 0.94);
-        for (slot, (index, _, _)) in mixes.iter().enumerate() {
-            self.apps[*index].boost_cap = levels[slot].clamp(0.0, global.target());
+        // 按端点把目标平分下去（见 `share_room`）。
+        let devices: Vec<Option<String>> = mixes.iter().map(|(_, device)| device.clone()).collect();
+        let levels = share_room(&devices, global.target());
+        for (slot, (index, _)) in mixes.iter().enumerate() {
+            // 目标只有一个 —— 「输出峰值占满幅多少」，剩下交给 Normalizer 自己走。
+            self.apps[*index].boost_target = levels[slot].clamp(0.0, global.target());
         }
 
         for pid in drops {
@@ -1706,23 +1498,12 @@ impl Worker {
 
         // 一台启用的设备都没有：没有会话可扫。
         let mut apps: Vec<AppEntry> = Vec::with_capacity(ids.len() * 4);
-        // 响应均衡的累积器要跨扫描活着。
-        //
-        // 这个函数每次都会把 `AppEntry` 全部重造（面板开着时 400ms 一次），
-        // 而平均窗口是 3 秒 —— 跟着条目一起重造的话永远攒不满一块，均衡等于不生效。
-        // 所以先按 key 把上一轮的累积器搬出来，造新条目时再塞回去；
-        // 应用真的退出了，那一份没人认领，随 `carried` 一起丢掉。
-        let mut carried: HashMap<String, Steady> = self
-            .apps
-            .iter_mut()
-            .map(|app| (app.key.clone(), std::mem::take(&mut app.steady)))
-            .collect();
         // 接管增益同样要跨扫描搬过去：否则 400ms 重造一次会把增益打回 1.0，
         // 接管流跟着停掉再建一次，面板开着时听感会一顿一顿的。
-        let mut carried_boost: HashMap<String, (bool, f32, f32)> = self
+        let mut carried_boost: HashMap<String, (bool, f32)> = self
             .apps
             .iter()
-            .map(|app| (app.key.clone(), (app.boost_on, app.boost_cap, app.boost_level)))
+            .map(|app| (app.key.clone(), (app.boost_on, app.boost_target)))
             .collect();
         // 接管端点也是：没在播放的那几轮扫描读不到「活会话」，不搬过去的话
         // 会退回一台瞎猜的设备，接管流白重开一次（声音跳台）。
@@ -1838,12 +1619,10 @@ impl Worker {
                     .map(|value| value.as_bool())
                     .unwrap_or(false);
 
-                // 上一轮的 AGC 状态（应用没变就接着用，别从零开始）。
-                let steady = carried.remove(&group_key).unwrap_or_default();
                 // 取在 `key` 被移走之前：同一条会话的接管增益也要接着用。
-                let (boost_on, boost_cap, boost_level) = carried_boost
+                let (boost_on, boost_target) = carried_boost
                     .remove(&group_key)
-                    .unwrap_or((false, 0.0, 0.0));
+                    .unwrap_or((false, 0.0));
                 // 接管流接哪台端点：正在这条设备上出声就认它，静着的应用沿用上一轮记下的。
                 let boost_device = if state == 1 {
                     Some(device_id.to_string())
@@ -1870,11 +1649,11 @@ impl Worker {
                     muted,
                     peak: 0.0,
                     raw_peak: 0.0,
+                    sound_stable: None,
+                    sound_changed_at: None,
                     state,
-                    steady,
                     boost_on,
-                    boost_cap,
-                    boost_level,
+                    boost_target,
                 });
             }
         }
@@ -1894,7 +1673,7 @@ impl Worker {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
 
-        if std::env::var_os("BOLUME_TRACE").is_some() {
+        if crate::platform::hotkey::trace_enabled() {
             let held: Vec<String> = self
                 .apps
                 .iter()
@@ -2044,6 +1823,48 @@ impl Worker {
                 .fold(0.0f32, f32::max);
             app.raw_peak = peak;
             app.peak = peak.clamp(0.0, 1.0);
+            // 「算不算在出声」去抖：应用进出不该让**别的**应用的音量跳。
+            //
+            // 实测过的现场：turbo 单独播时目标 0.906，另一个应用一出声音，目标
+            // 立刻跌到 0.426（−6.6dB），2.5 秒后又跳回 0.906。用户听到的是
+            // 「一边在放，一边音量忽大忽小」，和 PotPlayer 自己那路叠起来就是回响。
+            //
+            // 所以这里不直接看瞬时峰值，而是要求「出声 / 静音」各持续一段时间才
+            // 改判：短促的停顿（音乐过门、说话换气）不会让路数变来变去。
+            let sounding = peak >= crate::config::LoudnessConfig::MIN_PEAK;
+            match app.sound_stable {
+                None => {
+                    // 第一次见到**只认「在出声」**，不认「静音」。
+                    //
+                    // 认静音是个坑：应用刚被枚举出来、或者刚切完设备，那一拍
+                    // 峰值就是 0，一旦定成「静音」，它之后真出声了还要再等
+                    // [`SILENCE_DEBOUNCE`]… 不，等的是 `SOUND_DEBOUNCE`，
+                    // 但这条流会被判 `wanted = false` 直接收掉（截到过
+                    // `targets []`：两个应用都还在放，一个都没接管）。
+                    // 所以初始未知时，只有见到有声才落定；见到静音就继续等。
+                    if sounding {
+                        app.sound_stable = Some(true);
+                    }
+                    app.sound_changed_at = None;
+                }
+                Some(stable) if stable == sounding => {
+                    app.sound_changed_at = None;
+                }
+                Some(_) => {
+                    let now = Instant::now();
+                    let since = *app.sound_changed_at.get_or_insert(now);
+                    let need = if sounding {
+                        SOUND_DEBOUNCE
+                    } else {
+                        // 停下来要多等一点：一首歌两段之间的静音不该被当成退出。
+                        SILENCE_DEBOUNCE
+                    };
+                    if since.elapsed() >= need {
+                        app.sound_stable = Some(sounding);
+                        app.sound_changed_at = None;
+                    }
+                }
+            }
         }
     }
 
@@ -2192,6 +2013,22 @@ fn dump_volume_range() {
 mod tests {
     use super::*;
 
+    /// 去抖的时间门槛必须是「停下比出声更慢」。
+    ///
+    /// 两段音乐之间的留白、说话换气都在这量级；如果判停跟判出声一样快，
+    /// 其他应用的音量就会跟着一起一伏（实测现场：0.906 ↔ 0.426 来回跳）。
+    #[test]
+    fn silence_debounce_is_longer_than_sound() {
+        assert!(
+            SILENCE_DEBOUNCE > SOUND_DEBOUNCE,
+            "判停（{SILENCE_DEBOUNCE:?}）必须比判出声（{SOUND_DEBOUNCE:?}）更慢"
+        );
+        // 都得不短于两拍采音（15ms），否则去抖等于没加。
+        assert!(SOUND_DEBOUNCE >= Duration::from_millis(150));
+    }
+
+    use super::*;
+
     /// 验证设备变更通知真的接到了我们自己的实现上，并且能叫醒音频线程。
     ///
     /// 手工从 vtable 调一遍各个回调：`#[implement]` 生成的 vtable 若把
@@ -2239,120 +2076,46 @@ mod tests {
         let _ = unsafe { enumerator.UnregisterEndpointNotificationCallback(&notify) };
     }
 
-    /// 喂一块（26ms）的峰值。
-    fn feed(steady: &mut Steady, peak: f32, config: &crate::config::LoudnessConfig, blocks: u32) {
-        let block = crate::config::LoudnessConfig::BLOCK_MS as f32;
-        for _ in 0..blocks {
-            steady.push(peak, config, block);
-        }
-    }
-
-    /// 一段很轻的素材把增益抬高，然后进入完全静音：增益必须停住。
-    ///
-    /// 以前静音块也走「不到目标 → 投票加一」，增益会一路爬到上限；
-    /// 下一句一开口就是几倍爆音 —— 用户报的「一开始播放突然很大声、
-    /// 音质很差地响几百毫秒」。
-    #[test]
-    fn steady_holds_gain_through_silence() {
-        let config = crate::config::LoudnessConfig::default();
-        let mut steady = Steady::default();
-        feed(&mut steady, 0.02, &config, 1000);
-        let lifted = steady.gain;
-        assert!(lifted > 1.5, "很轻的素材应该把增益抬起来，实际 {lifted}");
-
-        feed(&mut steady, 0.0, &config, 1000);
-        assert!(
-            (steady.gain - lifted).abs() < 1e-6,
-            "静音块不该动增益：{lifted} -> {}",
-            steady.gain
-        );
-    }
-
-    /// 增益很高时突然来了强信号：**一块之内**就要压到防削顶线以下。
-    ///
-    /// 只按「减级别格」走的话要好几秒（smoothness 8 时从 4 倍降到 1 倍
-    /// 要 96 块 ≈ 2.5 秒），这 2.5 秒全是削顶失真。
-    #[test]
-    fn steady_kills_clipping_within_one_block() {
-        use crate::config::LoudnessConfig as C;
-        let config = crate::config::LoudnessConfig::default();
-        let mut steady = Steady::default();
-        feed(&mut steady, 0.02, &config, 1000);
-        assert!(steady.gain > 2.0, "先要把增益抬到 2 倍以上");
-
-        let gain = steady.push(0.9, &config, C::BLOCK_MS as f32);
-        assert!(
-            gain * 0.9 <= C::CLIP_LEVEL + 1e-4,
-            "一块之后仍超削顶线：gain {gain} × 0.9 = {}",
-            gain * 0.9
-        );
-    }
-
-    /// 削顶之后要落到**目标**上，而不是停在削顶线下面那一档。
-    ///
-    /// 只压到「不削顶」的话，输出会一直贴着 0.91（比目标 0.75 响 1.7dB），
-    /// 而靠投票一格一格降要一分多钟 —— 听感就是「突然变大声之后一直很大声」。
-    #[test]
-    fn steady_settles_on_target_after_clipping() {
-        use crate::config::LoudnessConfig as C;
-        let config = crate::config::LoudnessConfig::default();
-        let mut steady = Steady::default();
-        feed(&mut steady, 0.02, &config, 1000);
-        assert!(steady.gain > 2.0);
-
-        let gain = steady.push(0.9, &config, C::BLOCK_MS as f32);
-        assert!(
-            (gain * 0.9 - config.target()).abs() < 0.01,
-            "一块之后应该落在目标 {}，实际 {}",
-            config.target(),
-            gain * 0.9
-        );
-    }
-
-    /// 一直很轻的素材也不能把增益堆到上限之外（否则底噪会被一起抬成巨响）。
-    #[test]
-    fn steady_respects_max_gain() {
-        use crate::config::LoudnessConfig as C;
-        let config = crate::config::LoudnessConfig::default();
-        let mut steady = Steady::default();
-        feed(&mut steady, 0.001, &config, 4000);
-        assert!(
-            steady.gain <= C::MAX_GAIN + 1e-6,
-            "增益超过上限：{}",
-            steady.gain
-        );
-    }
-
     /// 一条流时原样给（不压）。
     #[test]
     fn share_room_keeps_a_single_stream() {
-        let out = share_room(&[None], &[0.9], 0.85);
-        assert!((out[0] - 0.9).abs() < 1e-6, "{:?}", out);
+        let out = share_room(&[None], 0.85);
+        assert!((out[0] - 0.85).abs() < 1e-6, "{out:?}");
     }
 
-    /// 同一条端点上的两条流：总和不能超过 room —— 否则混音器里削顶（「又破又炸」）。
+    /// 同一条端点上的两条流：按能量（`1/√n`）收，不许压到听不见。
+    ///
+    /// 以前是线性 `1/n`，两个应用一起就各掉 6.6dB —— 用户听到的是「声音很小」。
+    /// 非相干信号叠的是功率，`1/√2` 才是对的量级。
     #[test]
-    fn share_room_splits_two_streams_on_one_device() {
-        let devices = [None, None];
-        let out = share_room(&devices, &[0.9, 0.9], 0.85);
-        let total: f32 = out.iter().sum();
-        assert!(total <= 0.85 + 1e-5, "总和 {total} 超过了余量");
-        assert!((out[0] - out[1]).abs() < 1e-6, "一样响就该一样分：{out:?}");
+    fn share_room_splits_two_streams_by_energy() {
+        let out = share_room(&[None, None], 0.85);
+        assert!((out[0] - out[1]).abs() < 1e-6, "平摊就该一样：{out:?}");
+        // 85% × 0.94 / √2 ≈ 0.565，比线性那版（0.40）高 3dB。
+        assert!((out[0] - 0.565).abs() < 0.02, "{out:?}");
+        // 功率和不超过 room²（叠起来不会越过满幅）。
+        let power: f32 = out.iter().map(|v| v * v).sum();
+        assert!(power <= 0.85 * 0.85 * 1.01, "功率和 {power} 太大");
+    }
+
+    /// 路数越多收得越多，但**按 1/√n**，不能像 1/n 那样塌下去。
+    #[test]
+    fn share_room_falls_off_as_sqrt() {
+        let room = 0.9;
+        let one = share_room(&[None], room)[0];
+        let four = share_room(&[None, None, None, None], room)[0];
+        let ratio = four / one;
+        // 1/√4 = 0.5，再乘 0.94 的余量 = 0.47。
+        assert!((ratio - 0.47).abs() < 0.03, "四路应当约为单路的 0.47 倍，实际 {ratio}");
+        // 旧实现会是 0.25，这条守住别退回去。
+        assert!(ratio > 0.4, "别退化成线性平分：{ratio}");
     }
 
     /// 不同端点各算各的：一个在耳机、一个在音箱，两边各自满幅是对的。
     #[test]
     fn share_room_leaves_other_devices_alone() {
         let devices = [Some("a".to_string()), Some("b".to_string())];
-        let out = share_room(&devices, &[0.9, 0.9], 0.85);
-        assert!(out.iter().all(|level| (level - 0.9).abs() < 1e-6), "{out:?}");
-    }
-
-    /// 总量本来就不满时不动：别因为「有两条流」就把轻的那条压得更轻。
-    #[test]
-    fn share_room_leaves_quiet_mixes_alone() {
-        let devices = [None, None];
-        let out = share_room(&devices, &[0.2, 0.3], 0.85);
-        assert!((out[0] - 0.2).abs() < 1e-6 && (out[1] - 0.3).abs() < 1e-6, "{out:?}");
+        let out = share_room(&devices, 0.85);
+        assert!(out.iter().all(|level| (level - 0.85).abs() < 1e-6), "{out:?}");
     }
 }

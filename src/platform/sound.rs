@@ -24,6 +24,22 @@
 //! 在调用线程（UI 线程）里同步做，表现就是「闲置久了按第一下调音量，提示条晚一拍」——
 //! 实测冷态 40ms、热态 2ms。现在 [`step`] / [`preview`] 只把音源丢进队列，
 //! 实际播放跑在 `bolume-sound` 线程上（见 [`enqueue`]）。
+//!
+//! # 送不进去就重来一次
+//!
+//! 平台调用失败**不能静默吞**：`waveOutWrite` 一旦没送进设备（刚从睡眠里醒、
+//! 默认设备换过、句柄已废），丢掉返回值就等于这一声永远没了 —— 用户看到的是
+//! 「闲置很久之后，第一下快捷键没音效，第二下才正常」。现在由 [`play`] 统一兜底：
+//! 失败就关掉旧通道、按当前默认设备重开再来一次；`MAX_VOICES` 那两个名额被
+//! 卡死的缓冲占住（超过 [`STUCK_AFTER`] 还没报完成）也走这条路，否则音效会
+//! **永久**消失。诊断开关（`dist/trace.on`）下每发都记一行 `sound play gap=…`。
+//!
+//! # 调应用音量时响度跟着应用走
+//!
+//! 音效是 Bolume 自己的音频会话，系统只会按**设备**音量给这一路衰减。只按设备音量
+//! 走的话，拖应用滑条听到的一直是「设备那一声」，和刚设好的应用音量对不上 ——
+//! 割裂感就来自这儿。所以调单个应用时（[`step_app`]）多乘一道那个应用的线性音量，
+//! 听到多响 ≈ 这个应用以后有多响；设备那条路（[`step`]）不乘，免得衰减两遍。
 
 use std::{
     cell::{Cell, RefCell},
@@ -35,8 +51,8 @@ use std::{
 
 use windows::Win32::Media::Audio::{
     PlaySoundW, CALLBACK_NULL, HWAVEOUT, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, WAVEHDR,
-    WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WHDR_DONE, waveOutOpen, waveOutPrepareHeader,
-    waveOutUnprepareHeader, waveOutWrite,
+    WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WHDR_DONE, waveOutClose, waveOutOpen,
+    waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
 };
 use windows::core::{PCWSTR, PSTR};
 
@@ -58,6 +74,16 @@ const RATE: u32 = 44_100;
 /// 铃音也在这个额度里 —— 它已经从 300ms 收到 150ms（见 `synth`），
 /// 就是为了别把队列占满。
 const MAX_VOICES: usize = 2;
+
+/// 缓冲塞进去这么久还没报「播完」，就当它卡死了。
+///
+/// 音效最长 150ms，3 秒是量级上完全不可能的等待 —— 到点还没完成，只能是设备被拔、
+/// 驱动抽风、或者从睡眠里醒回来时那一发被吞了却没报完成。不清掉它，
+/// `MAX_VOICES` 两个名额被占满，之后**每一发**都进不去（表现为音效从此彻底消失）。
+const STUCK_AFTER: Duration = Duration::from_secs(3);
+
+/// 卡死时回给上层的「错误码」（不是真的 `MMRESULT`，日志里一眼认得出）。
+const STUCK: u32 = 0xFFFF_FFFE;
 
 /// 自定义文件最多取这么长（秒）：音效是「一下」，不是播放器。
 /// 挑了一首整曲进来也只放开头，免得拖一下滑条放半分钟。
@@ -89,6 +115,8 @@ struct Clip {
 struct Voice {
     header: Box<WAVEHDR>,
     clip: Arc<Clip>,
+    /// 塞进去的时刻 —— 用来认出「早就该播完却一直没报完成」的死缓冲。
+    born: Instant,
 }
 
 /// 常开的 `waveOut` 通道。
@@ -96,6 +124,16 @@ struct Player {
     handle: HWAVEOUT,
     rate: u32,
     voices: Vec<Voice>,
+}
+
+/// 一发缓冲塞进去的结果。
+///
+/// 「满了」和「出错」必须分开：满了是**有意**丢（连着响时不该越排越长），
+/// 出错是**故障**（设备换过、刚从睡眠里醒、句柄废了），那种得换个通道重来一次。
+enum Written {
+    Queued,
+    Full,
+    Failed(u32),
 }
 
 impl Player {
@@ -125,10 +163,13 @@ impl Player {
         None
     }
 
-    fn write(&mut self, clip: &Arc<Clip>) {
-        self.reap();
+    fn write(&mut self, clip: &Arc<Clip>) -> Written {
+        if self.reap() {
+            // 有缓冲卡死了：通道只能重开，交给调用方。
+            return Written::Failed(STUCK);
+        }
         if self.voices.len() >= MAX_VOICES {
-            return;
+            return Written::Full;
         }
         let mut header = Box::new(WAVEHDR {
             lpData: PSTR(clip.audio.as_ptr() as *mut u8),
@@ -137,23 +178,30 @@ impl Player {
         });
         let size = size_of::<WAVEHDR>() as u32;
         unsafe {
-            if waveOutPrepareHeader(self.handle, &mut *header, size) != 0 {
-                return;
+            let prepared = waveOutPrepareHeader(self.handle, &mut *header, size);
+            if prepared != 0 {
+                return Written::Failed(prepared);
             }
-            if waveOutWrite(self.handle, &mut *header, size) != 0 {
+            let written = waveOutWrite(self.handle, &mut *header, size);
+            if written != 0 {
                 let _ = waveOutUnprepareHeader(self.handle, &mut *header, size);
-                return;
+                return Written::Failed(written);
             }
         }
         self.voices.push(Voice {
             header,
             clip: Arc::clone(clip),
+            born: Instant::now(),
         });
+        Written::Queued
     }
 
     /// 回收已经播完的缓冲（否则排满就再也不出声了）。
-    fn reap(&mut self) {
+    ///
+    /// 返回 `true` = 有缓冲超时还挂着、又取消不掉 —— 这条通道废了，得重开。
+    fn reap(&mut self) -> bool {
         let size = size_of::<WAVEHDR>() as u32;
+        let mut stuck = false;
         let mut index = 0;
         while index < self.voices.len() {
             if self.voices[index].header.dwFlags & WHDR_DONE != 0 {
@@ -165,10 +213,32 @@ impl Player {
                     );
                 }
                 self.voices.remove(index);
-            } else {
-                index += 1;
+                continue;
             }
+            // 音效最长 150ms；过了这么多还在途，只能是卡死（设备被拔 / 驱动抽风）。
+            if self.voices[index].born.elapsed() > STUCK_AFTER {
+                let unprepared = unsafe {
+                    waveOutUnprepareHeader(self.handle, &mut *self.voices[index].header, size)
+                };
+                if unprepared == 0 {
+                    self.voices.remove(index);
+                    continue;
+                }
+                stuck = true;
+            }
+            index += 1;
         }
+        stuck
+    }
+
+    /// 关掉这条通道。设备换过 / 从睡眠里醒过来之后旧句柄可能已经废了，
+    /// 只能丢掉重开（重开会绑到**当前**的默认设备上）。
+    fn close(mut self) {
+        unsafe {
+            let _ = waveOutReset(self.handle);
+            let _ = waveOutClose(self.handle);
+        }
+        self.voices.clear();
     }
 }
 
@@ -176,6 +246,34 @@ impl Player {
 enum Sink {
     Wave(Player),
     Legacy,
+}
+
+impl Sink {
+    fn open() -> Self {
+        match Player::open() {
+            Some(player) => Sink::Wave(player),
+            // 通道开不出来（老声卡 / 独占模式）：退回 PlaySound，单发还是能响。
+            None => Sink::Legacy,
+        }
+    }
+}
+
+/// 上一次尝试出声的时刻（unix 毫秒），只用于日志里写清「隔了多久」。
+static LAST_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 距离上一次出声过了多少毫秒（第一次返回 0）。
+fn since_last_ms() -> u64 {
+    use std::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let previous = LAST_AT.swap(now, Ordering::Relaxed);
+    if previous == 0 || now < previous {
+        0
+    } else {
+        now - previous
+    }
 }
 
 /// 松手提示音：直接播系统「默认提示音」。
@@ -199,7 +297,32 @@ pub fn step(config: &Config, gesture: VolumeGesture) {
     if throttled() {
         return;
     }
-    enqueue(&config.volume_sound);
+    enqueue(&config.volume_sound, 1.0);
+}
+
+/// 调**某一个应用**的音量时响一下：这一声的响度跟着那个应用的新音量走。
+///
+/// 音效是 Bolume 自己的音频会话，系统只会按**设备**音量给它衰减 —— 拖应用的滑条
+/// 时听到的一直是「设备音量那一声」，耳朵听到的和刚设好的应用音量对不上，
+/// 割裂感就来自这儿。这里把应用的新音量（`level`，线性 0..=1，就是交给引擎的那个值）
+/// 乘进音效响度里，听到多响 ≈ 这个应用以后有多响。
+pub fn step_app(config: &Config, gesture: VolumeGesture, level: f32) {
+    if !config.volume_sound.covers(gesture) {
+        return;
+    }
+    if throttled() {
+        return;
+    }
+    enqueue(&config.volume_sound, app_scale(level));
+}
+
+/// 应用音量 → 音效响度倍率。
+///
+/// 留 [`APP_FLOOR`] 的下限：0 音量如果彻底没声，拖到最低就一点反馈都没有了
+/// （会以为软件卡住）。下限之上按线性音量缩放 —— 和系统给这一路音频衰减的口径一致。
+fn app_scale(level: f32) -> f32 {
+    const APP_FLOOR: f32 = 0.12;
+    APP_FLOOR + (1.0 - APP_FLOOR) * level.clamp(0.0, 1.0)
 }
 
 /// 试听：设置页那个按钮。
@@ -210,7 +333,7 @@ pub fn preview(config: &Config) {
     if throttled() {
         return;
     }
-    enqueue(&config.volume_sound);
+    enqueue(&config.volume_sound, 1.0);
 }
 
 /// 节流：`MIN_GAP` 之内只许响一声。留在调用线程上（`LAST` 是 thread_local），
@@ -235,10 +358,20 @@ fn throttled() -> bool {
 /// 摆在 UI 线程里就是「闲置久了按第一下，提示条晚一拍」：实测冷态 `play` 占 40ms、
 /// 热态 2ms（同一份代码、同一个键）。丢给声音线程之后，UI 只要把「播哪一段」
 /// 塞进队列就走，一个 `send` 的工夫。
-static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<crate::config::VolumeSoundConfig>> =
+static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> =
     std::sync::OnceLock::new();
 
-fn enqueue(sound: &crate::config::VolumeSoundConfig) {
+/// 一次「该响了」：音效配置 + 这一下的响度倍率。
+///
+/// `scale` 只有调**单个应用**的音量时才不是 1（见 [`step_app`]）—— 设备音量那条路
+/// 由系统自己按主音量衰减，这里再乘一道就成了两次衰减。
+#[derive(Clone)]
+struct Job {
+    sound: crate::config::VolumeSoundConfig,
+    scale: f32,
+}
+
+fn enqueue(sound: &crate::config::VolumeSoundConfig, scale: f32) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     /// 排队上限：声音线程万一被驱动卡住，别让队列跟着涨到天上去。
     static PENDING: AtomicUsize = AtomicUsize::new(0);
@@ -248,15 +381,19 @@ fn enqueue(sound: &crate::config::VolumeSoundConfig) {
         PENDING.fetch_sub(1, Ordering::SeqCst);
         return;
     }
+    let job = Job {
+        sound: sound.clone(),
+        scale,
+    };
     let sender = JOBS.get_or_init(|| {
-        let (sender, jobs) = std::sync::mpsc::channel::<crate::config::VolumeSoundConfig>();
+        let (sender, jobs) = std::sync::mpsc::channel::<Job>();
         // 起不来就退回自己播：宁可卡一下，也不能没声音。
         if std::thread::Builder::new()
             .name("bolume-sound".to_string())
             .spawn(move || {
-                while let Ok(sound) = jobs.recv() {
+                while let Ok(job) = jobs.recv() {
                     PENDING.fetch_sub(1, Ordering::SeqCst);
-                    play(&sound);
+                    play(&job);
                 }
             })
             .is_err()
@@ -265,10 +402,10 @@ fn enqueue(sound: &crate::config::VolumeSoundConfig) {
         }
         sender
     });
-    if sender.send(sound.clone()).is_err() {
+    if sender.send(job.clone()).is_err() {
         // 队列断了（线程没起来 / 已经退出）：就地在调用线程播。
         PENDING.fetch_sub(1, Ordering::SeqCst);
-        play(sound);
+        play(&job);
     }
 }
 
@@ -276,42 +413,100 @@ fn enqueue(sound: &crate::config::VolumeSoundConfig) {
 ///
 /// 只碰本线程的 `SINK` / 缓存，`waveOut` 用 `CALLBACK_NULL` 打开，没有线程亲和性 ——
 /// 所以整段可以放心跑在声音线程上。
-fn play(sound: &crate::config::VolumeSoundConfig) {
-    let gain = gain(sound.volume);
+///
+/// # 送不进去就重来一次
+///
+/// 原来这里把 `waveOutWrite` 的返回值丢掉：只要那一发失败（设备刚从睡眠里醒、
+/// 默认设备换过、句柄已经废了），这一声就**永远**听不到 —— 用户看到的就是
+/// 「闲置很久之后，第一下快捷键没声音」。现在改成失败就丢掉旧通道、按当前默认
+/// 设备重开一条再来一次；重开也失败就直接交给 `PlaySound`，总比彻底没声好。
+fn play(job: &Job) {
+    let sound = &job.sound;
+    let gain = gain(sound.volume) * job.scale;
     let base = format!("{}@{:03}", sound.source_key(), (gain * 1000.0) as u32);
+    let gap = since_last_ms();
+    let logging = crate::platform::hotkey::trace_enabled();
 
     SINK.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let sink = slot.get_or_insert_with(|| match Player::open() {
-            Some(player) => Sink::Wave(player),
-            // 通道开不出来（老声卡 / 独占模式）：退回 PlaySound，单发还是能响。
-            None => Sink::Legacy,
-        });
-        match sink {
-            Sink::Wave(player) => {
-                let clip = clip_for(&base, sound, gain, player.rate);
-                // 空 = 自定义文件读不出来，这一下就是不响（见 `build`）。
-                if clip.audio.is_empty() {
+        if slot.is_none() {
+            *slot = Some(Sink::open());
+        }
+        for attempt in 1..=2u32 {
+            let outcome = match slot.as_mut() {
+                Some(Sink::Wave(player)) => {
+                    let clip = clip_for(&base, sound, gain, player.rate);
+                    // 空 = 自定义文件读不出来，这一下就是不响（见 `build`）。
+                    if clip.audio.is_empty() {
+                        return;
+                    }
+                    player.write(&clip)
+                }
+                Some(Sink::Legacy) => legacy_write(&base, sound, gain, attempt > 1),
+                None => {
+                    *slot = Some(Sink::open());
+                    continue;
+                }
+            };
+            match outcome {
+                Written::Queued | Written::Full => {
+                    if logging {
+                        crate::platform::hotkey::trace(&format!(
+                            "sound play gap={gap}ms attempt={attempt} {}",
+                            match outcome {
+                                Written::Queued => "queued",
+                                _ => "queue full (dropped on purpose)",
+                            }
+                        ));
+                    }
                     return;
                 }
-                player.write(&clip);
-            }
-            Sink::Legacy => {
-                let bytes = wav_for(&base, sound, gain);
-                if bytes.is_empty() {
-                    return;
-                }
-                // `SND_NOSTOP`：正在响的那一声别被掐，这一发直接算失败。
-                unsafe {
-                    PlaySoundW(
-                        PCWSTR(bytes.as_ptr() as *const u16),
-                        None,
-                        SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP,
-                    );
+                Written::Failed(code) => {
+                    if logging {
+                        crate::platform::hotkey::trace(&format!(
+                            "sound write failed gap={gap}ms attempt={attempt} code=0x{code:X} \
+                             sink={}",
+                            matches!(slot.as_ref(), Some(Sink::Wave(_)))
+                                .then_some("waveOut")
+                                .unwrap_or("PlaySound")
+                        ));
+                    }
+                    // 旧通道大概率已经废了：关掉，按当前默认设备重开一条。
+                    match slot.take() {
+                        Some(Sink::Wave(player)) => player.close(),
+                        Some(Sink::Legacy) => {}
+                        None => {}
+                    }
+                    *slot = Some(Sink::open());
                 }
             }
         }
     });
+}
+
+/// `PlaySound` 那条退路。`interrupt` = 允许掐掉正在响的那一声（重试时才这么做）。
+fn legacy_write(
+    key: &str,
+    sound: &crate::config::VolumeSoundConfig,
+    gain: f32,
+    interrupt: bool,
+) -> Written {
+    let bytes = wav_for(key, sound, gain);
+    if bytes.is_empty() {
+        return Written::Queued;
+    }
+    // `SND_NOSTOP`：正在响的那一声别被掐，这一发直接算失败（然后由调用方决定怎么办）。
+    let flags = if interrupt {
+        SND_MEMORY | SND_ASYNC | SND_NODEFAULT
+    } else {
+        SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP
+    };
+    let played = unsafe { PlaySoundW(PCWSTR(bytes.as_ptr() as *const u16), None, flags) };
+    if played.as_bool() {
+        Written::Queued
+    } else {
+        Written::Failed(0)
+    }
 }
 
 /// 按缓存取一份「播放器口径」的 PCM。
@@ -803,13 +998,33 @@ mod tests {
 
     /// 音量越低样本越小：0 静音、100 满幅、60 在中间。
     #[test]
-    fn volume_scales_the_samples() {
-        let sound = VolumeSoundConfig::default();
+    fn volume_scales_the_samples() {        let sound = VolumeSoundConfig::default();
         let silent = peaks(&encode(&synth(sound.style), gain(0)));
         let half = peaks(&encode(&synth(sound.style), gain(60)));
         let full = peaks(&encode(&synth(sound.style), gain(100)));
         assert_eq!(silent, 0);
         assert!(half > 0 && half < full, "{half} 应落在 0 和 {full} 之间");
+    }
+
+    /// 调单个应用时：响度按那个应用的线性音量缩放，但拖到底也留一点下限 ——
+    /// 不然最低两格听不到任何反馈，看着像卡住了。
+    #[test]
+    fn app_level_scales_the_sound_but_keeps_a_floor() {
+        assert_eq!(app_scale(1.0), 1.0, "应用满音量时不该再动音效");
+        let quiet = app_scale(0.0);
+        assert!(quiet > 0.0 && quiet < 0.2, "0 音量要留一点下限（{quiet}）");
+        let half = app_scale(0.5);
+        assert!(half > quiet && half < 1.0, "中间要落在两端之间（{half}）");
+        // 单调：应用越响，音效越响。
+        let mut previous = -1.0;
+        for step in 0..=100 {
+            let value = app_scale(step as f32 / 100.0);
+            assert!(value >= previous, "响度必须随应用音量单调不减");
+            previous = value;
+        }
+        // 越界值别把它带飞。
+        assert_eq!(app_scale(-3.0), quiet);
+        assert_eq!(app_scale(9.0), 1.0);
     }
 
     /// 自定义文件按增益缩放，两个长度字段也跟着改。

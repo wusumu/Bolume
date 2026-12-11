@@ -28,6 +28,12 @@ use crate::{
 /// 步进钮宽度（横排挪到名称行里，竖排还在读数两侧）。
 const STEP_WIDTH: f32 = 16.0;
 
+/// 亮度的对表间隔（毫秒）。
+///
+/// 显示器自己的按键、显卡面板、笔记本厂商工具改亮度时**不给任何窗口发消息**，
+/// 只能定时问。一次 DDC 读几十毫秒，两秒多一轮既不拖界面也够跟手。
+const BRIGHTNESS_POLL_MS: u64 = 2400;
+
 const PAD: f32 = 7.0;
 /// 横排的左右内边距：和音量面板里的行对齐（那边是 `mx(6)` + `px(8)`）。
 const H_PAD: f32 = 14.0;
@@ -335,6 +341,27 @@ pub fn min_embed_height(cfg: &crate::config::Config, displays: usize) -> f32 {
         + preset_bar_extra(cfg, displays)
 }
 
+/// 一笔拖动 / 写入期间的本地预览值：值 + 什么时候记下的。
+///
+/// 只在这之后的一小段时间内可信（见 [`PREVIEW_FOR`]）—— 过了就老实以真实
+/// 回读为准，否则这条预览会把「外面改了亮度」永远盖住。
+#[derive(Clone, Copy)]
+struct Preview {
+    value: f32,
+    at: std::time::Instant,
+}
+
+/// 一条预览值能顶多久。
+///
+/// DDC 一次写六十毫秒、个别屏回读滞后到一秒左右，留够余量；再长就会盖住
+/// 外部改动的回读 —— 那正是「面板里的刻度不同步」。
+const PREVIEW_FOR: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// 一笔预览值此刻还算不算数。
+fn preview_is_live(preview: &Preview, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(preview.at) < PREVIEW_FOR
+}
+
 pub struct Brightness {
     pub config: Rc<RefCell<ConfigStore>>,
     pub engine: Rc<DisplayEngine>,
@@ -345,7 +372,13 @@ pub struct Brightness {
     focus: FocusHandle,
     drag: SliderDragState,
     /// 拖动滑条期间的本地值（key → 0..1）。DDC 写入慢，等回读再动会拖手。
-    drag_values: Rc<RefCell<HashMap<String, f32>>>,
+    ///
+    /// **每笔都带时限**（见 [`PREVIEW_FOR`]）：融合块是挂在音量面板里的长命
+    /// entity，没有「重新打开」这个时机来清这张表 —— 早先只有 `show()` /
+    /// `hide()` 会清，而融合块两个都不走，于是只要在面板里点过一次预设 / 拖过
+    /// 一次滑条，这条预览值就永久盖住真实回读：面板里的刻度从此不再跟外部
+    /// （显示器按键、显卡面板、别的软件）同步，收起再呼出也一样。
+    drag_values: Rc<RefCell<HashMap<String, Preview>>>,
     /// 正在手动输入哪一台的数值：(显示器 key, 已输入的字符)。
     editing: Option<(String, String)>,
     /// 刚点开输入格、还没敲过数字：第一下数字要顶掉原值。
@@ -553,9 +586,7 @@ impl Brightness {
         // 和快捷键记同一笔：回读要六十毫秒才回来，这期间别让它把目标盖回上一档。
         crate::gui::note_brightness(cx, key, value.min(100));
         // 立刻把本地预览摆到新位置：等 DDC 回读要几十毫秒，松手后滑条会先跳回去再回来。
-        self.drag_values
-            .borrow_mut()
-            .insert(key.to_string(), value.min(100) as f32 / 100.0);
+        self.note_preview(key, value.min(100) as f32 / 100.0);
     }
 
     /// 键盘：只在手动输入时吃键。
@@ -629,7 +660,7 @@ impl Brightness {
 
     /// 这台显示器此刻显示的值（拖动中优先用本地预览）。
     fn current_percent(&self, key: &str) -> Option<u32> {
-        if let Some(value) = self.drag_values.borrow().get(key) {
+        if let Some(value) = self.preview_of(key) {
             return Some((value * 100.0).round() as u32);
         }
         self.displays
@@ -637,6 +668,48 @@ impl Brightness {
             .iter()
             .find(|display| display.key == key)
             .and_then(|display| display.brightness)
+    }
+
+    /// 记一笔本地预览（拖动 / 点预设时，写入还没落地就先按它画）。
+    fn note_preview(&self, key: &str, value: f32) {
+        self.drag_values.borrow_mut().insert(
+            key.to_string(),
+            Preview {
+                value,
+                at: std::time::Instant::now(),
+            },
+        );
+    }
+
+    /// 取当前还在时限内的预览值。过期的就地丢掉 —— 否则它永远盖住回读。
+    fn preview_of(&self, key: &str) -> Option<f32> {
+        let now = std::time::Instant::now();
+        let live = {
+            let map = self.drag_values.borrow();
+            map.get(key)
+                .map(|preview| (preview.value, preview_is_live(preview, now)))
+        };
+        match live {
+            Some((value, true)) => Some(value),
+            Some((_, false)) => {
+                self.drag_values.borrow_mut().remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// 把过期的本地预览清掉；真清掉了就返回 `true`。
+    ///
+    /// 融合块没有自己的重绘节拍，预览到期必须有人来催一帧 —— 父面板每次收到
+    /// 回读事件（面板开着时约 2.4 秒一轮）就调一次这里，清掉了就顺手重画。
+    /// 少了这一句的表现是：刻度停在写入的那一刻，等一会儿也不自己回到真实值。
+    pub fn expire_previews(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let mut map = self.drag_values.borrow_mut();
+        let before = map.len();
+        map.retain(|_, preview| preview_is_live(preview, now));
+        map.len() != before
     }
 
     /// 光标所在的那台显示器 —— 预设左键点击就套给它。
@@ -979,6 +1052,39 @@ impl Brightness {
         .detach();
     }
 
+    /// 重新枚举一遍显示器（每次弹出都调：显示器自己的按钮、游戏切全屏都可能改过亮度）。
+    ///
+    /// 融合块（长在音量面板里）走的也是这一条 —— 它没有自己的「弹出」时机，
+    /// 由父面板代劳。
+    pub fn refresh_displays(&self) {
+        self.engine.send(DisplayCommand::Refresh);
+    }
+
+    /// 开着期间定时重读一遍亮度（显示器按键 / 别的软件改亮度不会通知任何窗口）。
+    ///
+    /// 和音量面板里那块融合块同一个口径、同一个节奏（约 2.4 秒一轮）。面板一关
+    /// 就退出，下次弹出重新起一条 —— 别让它常驻去轮 I2C。
+    fn watch_brightness(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(BRIGHTNESS_POLL_MS))
+                    .await;
+                let alive = this.update(cx, |this, _| {
+                    if !this.visible {
+                        return false;
+                    }
+                    this.engine.send(DisplayCommand::Reread);
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
         // 上次拖动的预览值到这次就不作数了，全部以真实回读为准。
@@ -986,7 +1092,9 @@ impl Brightness {
         self.editing = None;
         self.edit_replace = false;
         // 每次打开都重读一遍：显示器自己的按钮、游戏全屏切换都可能改过亮度。
-        self.engine.send(DisplayCommand::Refresh);
+        self.refresh_displays();
+        // 开着期间继续对表（硬件按键改亮度没有任何通知可收）。
+        self.watch_brightness(cx);
         // 动画开关与时长跟音量面板取自同一份配置、同一套曲线，两扇窗一起走。
         let animate = self.cfg().popup_animation && !cx.reduce_motion();
         let config_ms = self.cfg().popup_animation_ms;
@@ -1539,8 +1647,6 @@ impl Brightness {
         let drag_values = self.drag_values.clone();
         let engine = self.engine.clone();
         let key_for_slider = key.to_string();
-        let key_for_release = key.to_string();
-        let drag_values_release = self.drag_values.clone();
         VolumeSlider::new(
             SharedString::from(format!("bright-slider-{key}")),
             value,
@@ -1554,9 +1660,13 @@ impl Brightness {
         .vertical(vertical)
         .height(SLIDER_HEIGHT)
         .on_change(move |value, window, cx| {
-            drag_values
-                .borrow_mut()
-                .insert(key_for_slider.clone(), value);
+            drag_values.borrow_mut().insert(
+                key_for_slider.clone(),
+                Preview {
+                    value,
+                    at: std::time::Instant::now(),
+                },
+            );
             window.refresh();
             let percent = (value * 100.0).round().clamp(0.0, 100.0) as u32;
             engine.send(DisplayCommand::SetBrightness {
@@ -1565,10 +1675,9 @@ impl Brightness {
             });
             crate::gui::note_brightness(cx, &key_for_slider, percent);
         })
+        // 松手不清预览：那一笔写入才刚落地，清掉会先弹回旧值再跳回来。预览自己
+        // 带时限（`PREVIEW_FOR`），过点就把读数交还给真实回读。
         .on_release(move |window, _| {
-            // 松手后保留本地值，等下一次回读（面板重新打开时会读）再对齐。
-            let _ = &drag_values_release;
-            let _ = &key_for_release;
             window.refresh();
         })
     }
@@ -1586,10 +1695,7 @@ impl Brightness {
         let slot = Slot::of(display, self.current_percent(&key));
         let editable = slot.editable();
         let slider_value = self
-            .drag_values
-            .borrow()
-            .get(&key)
-            .copied()
+            .preview_of(&key)
             .unwrap_or(display.brightness.unwrap_or(0) as f32 / 100.0);
 
         // 名称行：名字 + 步进 + 保存预设。读数挪到下面跟亮度条同一排去了，
@@ -1687,10 +1793,7 @@ impl Brightness {
         let slot = Slot::of(display, self.current_percent(&key));
         let editable = slot.editable();
         let slider_value = self
-            .drag_values
-            .borrow()
-            .get(&key)
-            .copied()
+            .preview_of(&key)
             .unwrap_or(display.brightness.unwrap_or(0) as f32 / 100.0);
 
         let label = self.column_label(display, index, cfg.brightness.name_mode, window);
@@ -2286,8 +2389,8 @@ fn measure_text(text: &str, size: f32, window: &mut Window) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        BLOCK_GAP, CHIP_HEIGHT, EMPTY_HINT_HEIGHT, HEADER_HEIGHT, horizontal_height, panel_size,
-        strip_model,
+        BLOCK_GAP, CHIP_HEIGHT, EMPTY_HINT_HEIGHT, HEADER_HEIGHT, Preview, PREVIEW_FOR,
+        horizontal_height, panel_size, preview_is_live, strip_model,
     };
     use crate::config::{Config, PanelLayout};
 
@@ -2454,6 +2557,29 @@ mod tests {
         let tall = super::columns_height(&config, 2, false) - super::column_fixed_height(&config);
         // 多出来的高度全部进推子，正好差 200。
         assert!((tall - short - 200.0).abs() < 0.01, "{short} -> {tall}");
+    }
+
+    /// 本地预览必须自己过期：融合块是长命 entity，没有「重新打开」这个时机来
+    /// 清表。永不过期的表现就是用户报的「点过一次预设之后，用显示器按键改亮度，
+    /// 面板里的刻度再也不跟」。
+    #[test]
+    fn preview_gives_way_to_the_readback() {
+        let at = std::time::Instant::now();
+        let fresh = Preview {
+            value: 0.5,
+            at,
+        };
+        assert!(preview_is_live(&fresh, at));
+        assert!(preview_is_live(
+            &fresh,
+            at + PREVIEW_FOR - std::time::Duration::from_millis(1)
+        ));
+        // 到点就交还给真实回读。
+        assert!(!preview_is_live(&fresh, at + PREVIEW_FOR));
+        assert!(!preview_is_live(
+            &fresh,
+            at + PREVIEW_FOR + std::time::Duration::from_secs(30)
+        ));
     }
 
     #[test]

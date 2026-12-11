@@ -23,7 +23,13 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{
+                GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+                THREAD_PRIORITY_TIME_CRITICAL,
+            },
+        },
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey, VIRTUAL_KEY,
@@ -169,6 +175,79 @@ fn swallow_system_repeat(already_down: bool, action: Option<Action>) -> bool {
 /// 前 4 个 64 位字覆盖真实键码 0..=255，最后一个是伪键码（小键盘 `Num Left` 那一档）0x100 起。
 static DOWN_KEYS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// 被钩子扣下的那颗 Win 键：0 = 没有，0x5B / 0x5C = 左 / 右。
+///
+/// 自定义 Win 组合只能靠低级钩子抢（`RegisterHotKey` 抢不过系统）。既然抢，就得连
+/// Win 键本身一起罩住，否则两头挨打：
+///
+/// - 放行「Win 按下」，系统就记下了这一下，松手那发 keyup 只能吞掉 —— 而 keyup 被
+///   吞掉的消息根本不会更新系统的按键状态，系统从此以为 Win 一直按着（表现：Win 键
+///   抬不起来，之后按字母全变成 Win+字母）。
+/// - 连「Win 按下」也不管，那 `Win+A` 没被我们抢到时系统自己就把开始菜单弹了。
+///
+/// 所以改成**按下先扣住**，看清这一按是什么再还：
+///
+/// - 命中了我们配的组合 → 干脆不还，系统压根不知道 Win 按过，开始菜单不弹；
+/// - 是系统自己的组合（`Win+E` / `Win+D` 这类）→ 当场补一发 Win 按下，系统照常执行；
+/// - 只是单点了一下 Win → 松手时补「按下 + 松开」，开始菜单照旧弹出来。
+static WIN_TAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// 已经替系统补过 Win 按下了 —— 松手时得补回那一发 Win 松开，不然又是「抬不起来」。
+static WIN_REPLAYED: AtomicBool = AtomicBool::new(false);
+
+/// 这一轮「扣着 Win」有没有真的被我们用掉（触发了我们的组合）。用掉了就不补开始菜单。
+static WIN_USED: AtomicBool = AtomicBool::new(false);
+
+/// 配过带 Win 的组合没有。没配就一点都不碰 Win 键，开始菜单那条路原样交给系统。
+static WIN_TAKEOVER: AtomicBool = AtomicBool::new(false);
+
+/// 这一发「Win 按下」怎么处理。
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum WinDown {
+    /// 原样交给系统。
+    Pass,
+    /// 吞掉，但不动 `WIN_TAKEN`（录制中 / 长按重复）。
+    Swallow,
+    /// 扣下来，等看后续那颗键再决定归谁。
+    Take,
+}
+
+/// 这一发 Win 按下归谁管。
+///
+/// `injected` 是第一道闸：**别的程序按下的 Win，一概不碰。**
+///
+/// 这类软件（Quicker 的「发送按键」、AHK、键盘驱动的宏）都是 `SendInput` 一次性
+/// 往队列里塞一整串 `Win 按下 → 数字 → 数字松开 → Win 松开`。我们要是把其中的
+/// Win 按下扣下来、等到后面那颗键到达才补发，补发的那一发只能排到队列末尾 ——
+/// 系统看到的是「5 先到、Win 后到」，`Win+5` 这种要求 Win 一直按着的组合直接失效。
+/// 表现就是那家软件的热键「按了没反应」。
+///
+/// 物理按键（`injected == false`）完全不受影响，照旧扣下来。
+fn win_down_plan(
+    injected: bool,
+    capturing: bool,
+    blocked: bool,
+    takeover: bool,
+    already_down: bool,
+) -> WinDown {
+    if injected {
+        return WinDown::Pass;
+    }
+    if capturing {
+        // 录制时也吞掉按下：不吞就会一按弹出开始菜单，把录制打断。
+        return WinDown::Swallow;
+    }
+    if blocked || !takeover {
+        // 没配过 Win 组合（或在黑名单程序里）：一点都不碰，原样交给系统。
+        return WinDown::Pass;
+    }
+    if already_down {
+        // 按住不放补出来的重复，继续扣着，别把这一轮的状态重置掉。
+        return WinDown::Swallow;
+    }
+    WinDown::Take
+}
+
 fn desired() -> &'static Mutex<Vec<(u32, u32, u32)>> {
     DESIRED.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -200,8 +279,11 @@ pub fn send_mouse_hotkey(mods: u32, key: u32) {
 }
 
 /// 前台是不是命中黑名单（鼠标钩子也要问一句：让路时别把滚轮吞掉）。
+///
+/// 这里**必须现算**：鼠标钩子的轮询线程正是拿这个值去填它自己那份快照，
+/// 如果这里回读 `BLOCKED`，它就变成自己写自己读，永远停在初值上。
 pub fn is_blocked_now() -> bool {
-    list_blocked()
+    evaluate_blocked()
 }
 
 /// 调试日志写到哪：环境变量 `BOLUME_TRACE` 指的路径；没有就看程序目录里
@@ -225,26 +307,59 @@ fn trace_path() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
+/// 日志的写盘线程：`trace()` 只入队，真正的 `open / write / close` 在这条线程上。
+///
+/// 为什么不能就地写：`trace()` 有一大半调用点**跑在低级钩子回调和 `TIME_CRITICAL`
+/// 线程里**，而一次「开文件 + 写一行 + 关文件」在机械盘 / 杀毒软件实时扫描下能花
+/// 几十毫秒。开了 `trace.on` 反而把钩子拖到超过 `LowLevelHooksTimeout`（默认 300ms）
+/// 被系统摘掉 —— 越查越坏，正是这个坑最难查的地方（`CONVENTIONS` 第 92 条记过）。
+/// 入队是一次 `try_send`，O(1)，不碰磁盘。
+///
+/// 线程开一次就够：`trace()` 第一次真正要写时才建，没开日志的进程完全不建。
+fn trace_sink() -> Option<&'static async_channel::Sender<String>> {
+    static SINK: OnceLock<Option<async_channel::Sender<String>>> = OnceLock::new();
+    SINK.get_or_init(|| {
+        let path = trace_path()?.to_path_buf();
+        let (sender, receiver) = async_channel::unbounded::<String>();
+        std::thread::Builder::new()
+            .name("bolume-trace".into())
+            .spawn(move || {
+                let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                else {
+                    return;
+                };
+                // 一行一写、不攒缓冲：出问题时程序可能是被强杀的，攒着的那点会丢。
+                while let Ok(line) = receiver.recv_blocking() {
+                    let _ = writeln!(file, "{line}");
+                    let _ = file.flush();
+                }
+            })
+            .ok()?;
+        Some(sender)
+    })
+    .as_ref()
+}
+
 /// 调试用：把热键链路的关键节点追加写进调试日志（见 [`trace_path`]）。
 ///
 /// 媒体键走低级键盘钩子，出问题时「钩子没装上」和「键盘发的不是这个键码」
 /// 在界面上的表现完全一样（按了没反应），只能靠这条日志分开。
 /// 没开调试时整个函数几乎零成本（一次查缓存）。
+///
+/// 时间戳在这里取（不是写盘时取）：它要标的是「这一刻发生了什么」，
+/// 排队排多久与我们无关。
 pub fn trace(text: &str) {
-    let Some(path) = trace_path() else {
+    let Some(sink) = trace_sink() else {
         return;
     };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs_f64())
         .unwrap_or(0.0);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "{stamp:.3} {text}");
-    }
+    let _ = sink.try_send(format!("{stamp:.3} {text}"));
 }
 
 /// 调试日志开着没有（热区滚轮那种每发都打的地方先问一句，别白拼字符串）。
@@ -482,37 +597,145 @@ pub const VK_CLEAR: u32 = 0x0C; // 小键盘 5（NumLock 关着时）
 const SELF_INJECT_TAG: usize = 0x0042_4F4C_55; // "BOLU"
 
 /// 把媒体键按键注入系统（钩子靠 `SELF_INJECT_TAG` 认出这一发并放行）。
+///
+/// **注入前必须把手上的修饰键让开**：用户配的 `Ctrl+Alt+←` 是按住两个修饰键再按方向键，
+/// 我们吞掉方向键之后手上那两颗还按着，这时候注入媒体键，系统收到的是
+/// 「Ctrl+Alt+媒体键」—— 媒体键那条路（系统的媒体键转发 / SMTC）只认**裸**键，
+/// 带修饰的一律当普通组合键丢掉。症状就是「卡片弹了、歌不切」，而鼠标上的
+/// 上一曲 / 下一曲侧键（裸键）照常好使 —— 两条路调的其实是同一个函数。
+///
+/// 做法：把自己正按着的修饰键（左右码都算，generic 码也带上）先注入一对 keyup，
+/// 发完立刻按回去。这一对是 `SELF_INJECT_TAG` 注入的，钩子整条跳过，不会写进
+/// 「按下表」，也就不会把连发 / 录制那套搞乱。
+///
+/// **必须是一次 `SendInput`**：分成九次调用时，那几毫秒里系统状态是「Ctrl 松着」，
+/// 前台程序有机会收到一发假的 Ctrl up/down（编辑器的选区、输入法的中英切换都会理它）。
+/// 一次调用里排好「松修饰键 → 媒体键 → 按回修饰键」，系统当一串原子事件处理，
+/// 中间那个窗口短到看不见。
 pub fn send_media_key(key: u32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
     };
 
-    let key = VIRTUAL_KEY(key as u16);
-    let events = [
+    /// 真的按着才让开的修饰键（generic 码 + 左右分码，见 `current_modifiers`）。
+    fn held_modifiers() -> Vec<u32> {
+        [
+            0x11u32, 0xA2, 0xA3, // Ctrl
+            0x12, 0xA4, 0xA5, // Alt
+            0x10, 0xA0, 0xA1, // Shift
+            0x5B, 0x5C, // Win
+        ]
+        .into_iter()
+        .filter(|key| is_key_down(*key) || tracked_down(*key))
+        .collect()
+    }
+
+    fn key_event(key: u16, up: bool) -> INPUT {
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: key,
+                    wVk: VIRTUAL_KEY(key),
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
                     dwExtraInfo: SELF_INJECT_TAG,
                     ..Default::default()
                 },
             },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: key,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    dwExtraInfo: SELF_INJECT_TAG,
-                    ..Default::default()
-                },
-            },
-        },
-    ];
+        }
+    }
+
+    let release = held_modifiers();
+    let mut events = Vec::with_capacity(release.len() * 2 + 2);
+    for modifier in &release {
+        events.push(key_event(*modifier as u16, true));
+    }
+    events.push(key_event(key as u16, false));
+    events.push(key_event(key as u16, true));
+    // 按回去的顺序和松开相反：先松的先按回，修饰键之间的相对顺序不会反过来。
+    for modifier in release.iter().rev() {
+        events.push(key_event(*modifier as u16, false));
+    }
+
+    if !release.is_empty() {
+        trace(&format!(
+            "media send vk=0x{key:02X} unmods={}",
+            release.len()
+        ));
+    }
     let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
     sent == events.len() as u32
+}
+
+/// 往系统里补一发**单个**按键（不配对）。钩子靠 `SELF_INJECT_TAG` 认出是自己打的。
+///
+/// 只给 `WIN_TAKEN` 那一套用：Win 键被我们扣下之后，得按「这一按归谁」还回去，
+/// 还的时候是按下还是松开得分开打（见 `resolve_win_pending`）。
+fn inject_key(key: u32, up: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    };
+
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(key as u16),
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwExtraInfo: SELF_INJECT_TAG,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// 松手时要补什么：`(补一发 Win 松开, 补「按下 + 松开」这一对)`。
+///
+/// - 按下时已经补过（系统组合那条路）→ 只补松开；
+/// - 被我们用掉了（命中了自定义组合）→ 什么都不补，系统那边压根不知道 Win 按过；
+/// - 都不是（单纯点了一下 Win）→ 补一对，开始菜单照旧弹。
+fn win_release_plan(replayed: bool, used: bool) -> (bool, bool) {
+    if replayed {
+        (true, false)
+    } else if used {
+        (false, false)
+    } else {
+        (false, true)
+    }
+}
+
+/// 扣下的 Win 按下，这一下到底归谁。
+///
+/// `ours = true`：命中了我们自己的组合，不还 —— 系统不知道 Win 按过，开始菜单不弹，
+/// 松手时也不会留下「Win 按着」的状态。
+///
+/// `ours = false`：这一发不归我们管，把 Win 按下补回去，系统才认得出 `Win+E` 这类
+/// 组合（不补的话就只剩一个 E）。补过之后松手时要补那一发 Win 松开，见 `keyboard_proc`。
+fn resolve_win_pending(ours: bool) {
+    let side = WIN_TAKEN.load(Ordering::SeqCst);
+    if side == 0 {
+        return;
+    }
+    if ours {
+        WIN_USED.store(true, Ordering::SeqCst);
+        return;
+    }
+    if WIN_REPLAYED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    trace(&format!("hook replay win down vk=0x{side:02X}"));
+    inject_key(side, false);
+}
+
+/// 放行这一发（`CallNextHookEx` 的包装）：先把扣下的 Win 还回去再放。
+///
+/// `replay` 传 false 只给修饰键用 —— 用户正按着 `Win+Shift+S` 的中间那一步，
+/// 这时候把 Win 补回系统，后面那发 S 就变成系统自己的 `Win+Shift+S` 了。
+fn pass_next(code: i32, wparam: WPARAM, lparam: LPARAM, replay: bool) -> LRESULT {
+    if replay {
+        resolve_win_pending(false);
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 /// 这次按下的是不是一个「裸的」系统媒体 / 音量键（没带任何修饰）。
@@ -545,6 +768,8 @@ pub fn forward_to_system(action: Action) -> bool {
 pub fn spawn() -> async_channel::Receiver<Hotkey> {
     let (sender, receiver) = async_channel::unbounded();
     let _ = SENDER.set(sender);
+    // 黑名单结果由后台线程刷新，钩子只读原子量（理由见 `BLOCKED`）。
+    start_block_poll();
     let _ = std::thread::Builder::new()
         .name("bolume-hotkey".into())
         .spawn(|| unsafe {
@@ -556,6 +781,16 @@ pub fn spawn() -> async_channel::Receiver<Hotkey> {
 }
 
 unsafe fn run_message_loop() -> windows::core::Result<()> {
+    // 低级键盘钩子的回调就跑在这个线程上：**整台机器的每一次按键都要等它返回**。
+    // 满载时普通优先级的线程排在队尾，回调一旦超过系统的 `LowLevelHooksTimeout`
+    // （默认 300ms），这一发输入会被跳过、Windows 7 之后还会**直接把钩子卸掉**。
+    // 那就是「有时候按了没反应，过几秒又好了，像休眠过一样」：钩子被摘了，
+    // 要等看门狗（每 5 秒）重装才回来。
+    //
+    // 鼠标钩子那条线程早就这么做了（见 `mouse_wheel`），键盘这条一直空着 ——
+    // 同一个理由、同一个做法，补上。回调本身只做几次加锁和向量扫描，占用极短。
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+
     let instance = unsafe { GetModuleHandleW(None) }?;
     let class_name = w!("BolumeHotkeySink");
     let class = WNDCLASSW {
@@ -716,6 +951,32 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if let Some(identity) = key_identity(info) {
             forget_key_down(identity);
         }
+        // 松开的正是那颗被扣下的 Win：把欠系统的那一笔还清，然后吞掉这一发
+        // （系统那边本来就没收到我们的 Win 按下，再送一发松开只会对不上）。
+        //
+        // `injected` 那一发不认：别人的程序自己会配对发出 Win 按下 / 松开，
+        // 我们插一手只会把它们的序列搅乱（见 `win_down_plan`）。
+        if matches!(info.vkCode, 0x5B | 0x5C)
+            && !injected
+            && WIN_TAKEN.load(Ordering::SeqCst) != 0
+        {
+            let side = WIN_TAKEN.swap(0, Ordering::SeqCst);
+            let replayed = WIN_REPLAYED.swap(false, Ordering::SeqCst);
+            let used = WIN_USED.swap(false, Ordering::SeqCst);
+            let (send_up, send_tap) = win_release_plan(replayed, used);
+            if send_up {
+                // 按下时已经补过一次（系统组合那条路），松开也补上，
+                // 否则系统那边又留着「Win 一直按着」。
+                inject_key(side, true);
+            }
+            if send_tap {
+                // 单纯点了一下 Win：补「按下 + 松开」一发，开始菜单照旧弹出来。
+                trace(&format!("hook replay win tap vk=0x{side:02X}"));
+                inject_key(side, false);
+                inject_key(side, true);
+            }
+            return LRESULT(1);
+        }
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
     // 小键盘那几颗在 NumLock 关着时报的是方向 / Ins / Del 那一组：键码和真方向键
@@ -744,22 +1005,66 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         .or_else(|| volume_action(key));
     let system_repeat = already_down && ignore_system_repeat_for(action);
 
-    // 普通键（字母 / F 键那一类）平时根本不归钩子管。只有开着「按下时不发送
-    // 原始按键」、并且这一发正好是配过的组合时才接管 —— 其余一律原样放行。
-    // 录制期间也放行：录制靠设置页窗口自己的 keydown，钩子插一手会把
-    // Esc / Backspace 这类也吞掉，反而录不下去。
-    if !is_hook_key(key) {
-        if !swallow_raw_for(binding)
-            || CAPTURING.load(Ordering::SeqCst)
-            || list_blocked()
-            || binding.is_none()
-        {
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    // Win 键本身：配过带 Win 的组合时由钩子罩住（原理见 `WIN_TAKEN` 那段）。
+    //
+    // 顺序很关键 —— 这里在 `mark_key_down` 之后，所以后续那几发组合键算修饰位时，
+    // `current_modifiers` 从「按下表」里照样读得到 Win 是按着的。
+    if matches!(key, 0x5B | 0x5C) {
+        match win_down_plan(
+            injected,
+            CAPTURING.load(Ordering::SeqCst),
+            list_blocked(),
+            WIN_TAKEOVER.load(Ordering::SeqCst),
+            already_down,
+        ) {
+            WinDown::Pass => {
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) }
+            }
+            WinDown::Swallow => return LRESULT(1),
+            WinDown::Take => {}
         }
-        trace(&format!("hook swallow raw vk=0x{key:02X} mods={mods}"));
-        if swallow_system_repeat(already_down, action) {
+        WIN_TAKEN.store(key, Ordering::SeqCst);
+        WIN_REPLAYED.store(false, Ordering::SeqCst);
+        WIN_USED.store(false, Ordering::SeqCst);
+        trace(&format!("hook take win down vk=0x{key:02X}"));
+        return LRESULT(1);
+    }
+    // 修饰键（Shift / Ctrl / Alt）先扣着不还：`Win+Shift+S` 的中间一步放给系统，
+    // 它会当场执行自己的 `Win+Shift+S`；留给后面那颗主角键再决定归谁。
+    let replay_win = !is_modifier_key(key);
+
+    // 普通键（字母 / F 键那一类）平时根本不归钩子管。两种例外，其余一律原样放行：
+    //
+    // 1. 开着「按下时不发送原始按键」并且这一发正好是配过的组合时接管；
+    // 2. 带 Win 的组合。这类键系统永远抢在前面（单按 Win 弹开始菜单、Win+字母
+    //    多半是系统自己的快捷键），`RegisterHotKey` 抢不过来，设置页那边也常
+    //    收不到 keydown —— 录入和触发都只能靠钩子自己接。录制期间也走这条，
+    //    否则 Win 组合根本录不进去。
+    //
+    // 录制期间非 Win 的组合仍然放行：那条路靠设置页窗口自己的 keydown，钩子插一手
+    // 会把 Esc / Backspace 这类也吞掉，反而录不下去。
+    if !is_hook_key(key) {
+        let capturing = CAPTURING.load(Ordering::SeqCst);
+        let win_combo = mods & MOD_WIN != 0;
+        let recording = win_combo && capturing;
+        let swallowing = !capturing && binding.is_some() && swallow_raw_for(binding);
+        // 单独按 Win（或别的修饰键）：录制时吞掉，别让开始菜单弹出来打断录制。
+        // 但不当成一次录入 —— 光一个 Win 没有能绑的动作。
+        if recording && is_modifier_key(key) {
             return LRESULT(1);
         }
+        if list_blocked() || !(recording || swallowing) {
+            return pass_next(code, wparam, lparam, replay_win);
+        }
+        trace(&format!(
+            "hook take vk=0x{key:02X} mods={mods} capturing={capturing}"
+        ));
+        if swallow_system_repeat(already_down, action) {
+            resolve_win_pending(true);
+            return LRESULT(1);
+        }
+        // 这一发归我们：系统不知道 Win 按过，开始菜单不会跟着弹。
+        resolve_win_pending(true);
         send_hotkey(Hotkey::new(mods, key));
         return LRESULT(1);
     }
@@ -784,7 +1089,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     // 全屏那一路由主线程兜（`forward_to_system`）。
     if list_blocked() {
         trace(&format!("hook pass-through vk=0x{key:02X} (app blocked)"));
-        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        return pass_next(code, wparam, lparam, replay_win);
     }
 
     let bound = binding.is_some();
@@ -805,11 +1110,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 send_hotkey(hotkey);
             }
             trace(&format!("hook pass-through vk=0x{key:02X} (raw allowed)"));
-            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            return pass_next(code, wparam, lparam, replay_win);
         }
         if swallow_system_repeat(already_down, action) {
+            resolve_win_pending(true);
             return LRESULT(1);
         }
+        resolve_win_pending(true);
         send_hotkey(hotkey);
         return LRESULT(1);
     }
@@ -821,14 +1128,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if let Some(unbound) = media_action(key).or_else(|| volume_action(key)) {
             if takeover(unbound) {
                 if swallow_system_repeat(already_down, Some(unbound)) {
+                    resolve_win_pending(true);
                     return LRESULT(1);
                 }
+                resolve_win_pending(true);
                 send_hotkey(hotkey);
                 return LRESULT(1);
             }
         }
     }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    pass_next(code, wparam, lparam, replay_win)
 }
 
 /// 这一发（修饰键 + 键码）命中的是哪个动作；没配过就是 `None`。
@@ -959,20 +1268,37 @@ fn forget_key_down(key: u32) {
 /// 当前按住的修饰键（钩子里拿不到 gpui 的修饰符状态，直接问系统）。
 pub fn current_modifiers() -> u32 {
     let pressed = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) } as u16 & 0x8000 != 0;
+    // 钩子吞掉的 keydown 不会进系统的键盘状态，`GetAsyncKeyState` 对那几颗键永远报
+    // 「没按着」。录制时 Win 的 keydown 正是被我们吞掉的（见 `keyboard_proc`：不吞就
+    // 会一按弹出开始菜单，把录制打断），所以修饰位还得并上钩子自己那张按下表 ——
+    // 不然 Win+A 会被录成 A，界面上看着就是「Win 组合键录不进去」。
+    let held = |key: u32| pressed(VIRTUAL_KEY(key as u16)) || tracked_down(key);
     let mut mods = 0;
-    if pressed(VK_CONTROL) {
+    if held(VK_CONTROL.0 as u32) || held(0xA2) || held(0xA3) {
         mods |= MOD_CONTROL;
     }
-    if pressed(VK_MENU) {
+    if held(VK_MENU.0 as u32) || held(0xA4) || held(0xA5) {
         mods |= MOD_ALT;
     }
-    if pressed(VK_SHIFT) {
+    if held(VK_SHIFT.0 as u32) || held(0xA0) || held(0xA1) {
         mods |= MOD_SHIFT;
     }
-    if pressed(VK_LWIN) || pressed(VK_RWIN) {
+    if held(VK_LWIN.0 as u32) || held(VK_RWIN.0 as u32) {
         mods |= MOD_WIN;
     }
     mods
+}
+
+/// 这几颗键自己就是修饰键（左右各一份，加上系统报的通用码）。
+///
+/// 单独按下它们不算一次组合录入 —— 录制时一律不动，免得 Win 一按就弹开始菜单。
+fn is_modifier_key(key: u32) -> bool {
+    matches!(
+        key,
+        0x10 | 0x11 | 0x12         // Shift / Ctrl / Alt（通用码）
+        | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 // 左右分开的 Shift / Ctrl / Alt
+        | 0x5B | 0x5C // 左右 Win
+    )
 }
 
 /// 钩子负责的键：浏览器键 0xA6..0xAC、音量键 0xAD..0xAF、媒体键 0xB0..0xB7，
@@ -1110,15 +1436,26 @@ static BLOCK_LIST: Mutex<AppBlockConfig> = Mutex::new(AppBlockConfig {
     entries: Vec::new(),
 });
 
+/// 「现在这一发按键该不该让路」的结果位。
+///
+/// 钩子回调里**只读这一个原子量**，不再现算 —— 理由和鼠标钩子那边一样
+/// （见 `mouse_wheel` 的 `BLOCKED`）：算一次要走 `CreateToolhelp32Snapshot`
+/// 加几轮 `OpenProcess`，进程多的机器上要几毫秒；而这段代码现在跑在
+/// `THREAD_PRIORITY_TIME_CRITICAL` 上，整台机器的每一次按键都在等它返回。
+/// 算得慢一点只是「迟半秒生效」，算在回调里则是卡住所有人。
+static BLOCKED: AtomicBool = AtomicBool::new(false);
+
 /// 同步黑名单（`apply_config` 里调）。
 pub fn set_blocklist(block: &AppBlockConfig) {
     if let Ok(mut list) = BLOCK_LIST.lock() {
         *list = block.clone();
     }
+    // 刚改完就重算一次：设置页里把程序拖进名单，不该还要等下一轮轮询才生效。
+    BLOCKED.store(evaluate_blocked(), Ordering::Relaxed);
 }
 
-/// 前台进程（含祖先）命中黑名单没有。
-fn list_blocked() -> bool {
+/// 前台进程（含祖先）命中黑名单没有。**这条路会枚举进程，别在钩子里调。**
+fn evaluate_blocked() -> bool {
     let block = match BLOCK_LIST.lock() {
         Ok(list) => list.clone(),
         Err(error) => error.into_inner().clone(),
@@ -1129,6 +1466,25 @@ fn list_blocked() -> bool {
     crate::platform::fullscreen::foreground_process_chain()
         .iter()
         .any(|exe| block.blocks_exe(exe))
+}
+
+/// 钩子里问的那一句：读上一轮轮询的结果（见 [`BLOCKED`]）。
+fn list_blocked() -> bool {
+    BLOCKED.load(Ordering::Relaxed)
+}
+
+/// 起一条后台线程每 500ms 刷新一次 [`BLOCKED`]。
+///
+/// 500ms 与鼠标钩子那份轮询保持一致：两边看到的「前台是谁」应当同步，
+/// 否则同一次按键在键盘钩子和鼠标钩子里会被判成两种结果。
+fn start_block_poll() {
+    std::thread::Builder::new()
+        .name("bolume-key-block-poll".into())
+        .spawn(|| loop {
+            BLOCKED.store(evaluate_blocked(), Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        })
+        .ok();
 }
 
 /// 媒体播放键 → 对应动作。只有这四个会被「接管」；
@@ -1197,7 +1553,11 @@ unsafe fn apply_desired(hwnd: HWND) {
         // 而低级钩子返回 1 是真的从输入队列里抹掉。
         // 钩子没装上（HOOK = 0）时仍然走注册 —— 宁可按键漏出去，也别让快捷键整个失效。
         let hook_alive = HOOK.load(Ordering::SeqCst) != 0;
-        if is_hook_key(key) || (hook_alive && swallow_raw_for(action)) {
+        // 带 Win 的组合注册不上：Win+X 里一多半被系统自己占着（Win+A 是通知中心），
+        // `RegisterHotKey` 抢不过就静默跳过，用户看到的是「录了没用」。交给钩子：
+        // 钩子先于系统拿到按键，抢下来连「Win 松开 → 开始菜单」也一起吞掉。
+        let win_combo = mods & MOD_WIN != 0;
+        if is_hook_key(key) || (hook_alive && (swallow_raw_for(action) || win_combo)) {
             // 媒体键交给低级钩子，不走 RegisterHotKey（那类键注册不上，
             // 万一注册上了还会和钩子重复触发）。方向 / Ins / Del 那一组也走钩子：
             // `RegisterHotKey` 只认键码，小键盘在 NumLock 关着时冒充的就是同一个
@@ -1224,6 +1584,12 @@ unsafe fn apply_desired(hwnd: HWND) {
     let registered_count = registered.len();
     drop(registered);
 
+    // 有没有配过带 Win 的组合：有才去扣 Win 键本身，没配就一点都不碰
+    // （不碰 = 开始菜单、`Win+E` 这些原样归系统，见 `WIN_TAKEN` 那段）。
+    WIN_TAKEOVER.store(
+        hooked.iter().any(|(mods, _, _)| mods & MOD_WIN != 0),
+        Ordering::SeqCst,
+    );
     trace(&format!(
         "apply registered={registered_count} hooked={hooked:?}"
     ));
@@ -2048,6 +2414,19 @@ mod tests {
         assert_eq!(media_action(0xAF), None);
     }
 
+    /// 修饰键本身不能当成一次组合录进去：录制时按 Win 只是「按住了一个修饰键」，
+    /// 落子会得到 `Win+Win` 这种绑不上的组合（而且会把开始菜单带出来）。
+    #[test]
+    fn modifier_keys_are_never_a_binding() {
+        for key in [0x10u32, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5] {
+            assert!(is_modifier_key(key), "0x{key:02X} 是修饰键");
+        }
+        // 普通键 / 媒体键 / 小键盘都不是 —— 它们照样能当主键录。
+        for key in [0x41u32, 0x70, VK_VOLUME_UP, 0x60, 0x0D] {
+            assert!(!is_modifier_key(key), "0x{key:02X} 不是修饰键");
+        }
+    }
+
     /// 「不发送原始按键」关着时，方向键 / 小键盘这些走钩子的键必须原样还给系统，
     /// 只有被接管的音量 / 媒体键例外（放出去会多动一次）。
     #[test]
@@ -2064,5 +2443,61 @@ mod tests {
         ] {
             assert!(taken_over(key), "0x{key:02X} 是接管的系统键，不能放");
         }
+    }
+
+    /// 扣下的 Win 松开时补哪几发 —— 三种情况各一条，不能多补也不能少补。
+    ///
+    /// 少补：系统那边留着「Win 按着」，表现就是 Win 键抬不起来（之后按字母全变成
+    /// Win+字母）；多补：每按一次自定义组合就弹一次开始菜单。
+    #[test]
+    fn win_release_pays_back_exactly_what_it_owes() {
+        // 按下时补过（系统组合那条路）：只补松开。
+        assert_eq!(win_release_plan(true, false), (true, false));
+        assert_eq!(win_release_plan(true, true), (true, false));
+        // 被我们的组合用掉了：系统不知道 Win 按过，什么都不补。
+        assert_eq!(win_release_plan(false, true), (false, false));
+        // 单纯点了一下 Win：补一对，开始菜单照旧弹。
+        assert_eq!(win_release_plan(false, false), (false, true));
+    }
+
+    /// 别的程序按下的 Win 一概不碰 —— 扣了它，对方发的那串组合就散架了。
+    #[test]
+    fn injected_win_is_never_taken() {
+        // 配过 Win 组合、也没在录制、Win 又没按着 —— 物理按键这时候会被扣下来。
+        assert_eq!(
+            win_down_plan(false, false, false, true, false),
+            WinDown::Take
+        );
+        // 同样的条件，只要是别人注入的，就原样放行。
+        assert_eq!(
+            win_down_plan(true, false, false, true, false),
+            WinDown::Pass
+        );
+        // 录制中也不碰别人的注入：那是别的软件的正常输入。
+        assert_eq!(win_down_plan(true, true, false, true, false), WinDown::Pass);
+    }
+
+    /// 其余几条分支（录制、黑名单、长按重复）各归各的。
+    #[test]
+    fn win_down_plan_covers_the_rest() {
+        // 录制：吞掉，但不扣 —— 免得一按弹开始菜单打断录制。
+        assert_eq!(
+            win_down_plan(false, true, false, true, false),
+            WinDown::Swallow
+        );
+        // 黑名单程序里 / 没配 Win 组合：一点都不碰。
+        assert_eq!(
+            win_down_plan(false, false, true, true, false),
+            WinDown::Pass
+        );
+        assert_eq!(
+            win_down_plan(false, false, false, false, false),
+            WinDown::Pass
+        );
+        // 长按补出来的重复：继续吞，别把这一轮状态重置掉。
+        assert_eq!(
+            win_down_plan(false, false, false, true, true),
+            WinDown::Swallow
+        );
     }
 }
