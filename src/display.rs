@@ -338,6 +338,14 @@ struct Entry {
     name: String,
     /// 这台显示器自己报的上限（dxva2 的 `maximum`）。取不到时按 100。
     max: u32,
+    /// 这台显示器**实测**出来的下限（原始值）。
+    ///
+    /// VCP 0x10 只报上限，下限得自己量：把亮度写到 0 时显示器会把自己钳到最暗
+    /// 那一档，落定后读回来的就是这个值。实测 ROG STRIX XG27AQNGV 报 `max=500`，
+    /// 可最暗的一档是 100 —— 按 `0..max` 换算的话「拖到 0%」写 0 被钳成 100、
+    /// 读回 20%，滑条就自己弹回去。按 `min..max` 换算，0% 才真的落在这台屏的
+    /// 最暗一档。量出来之前是 0。
+    min: u32,
     /// 最近一次读到的原始值（不是百分比）。
     raw: u32,
     /// 这一轮到底读没读到。**只代表「刚才那几次读」，不是终身判决**：
@@ -359,7 +367,7 @@ impl Entry {
         DisplayInfo {
             key: self.key.clone(),
             name: self.name.clone(),
-            brightness: self.readable.then(|| percent_of(self.raw, self.max)),
+            brightness: self.readable.then(|| percent_of(self.raw, self.min, self.max)),
             hdr: self.hdr,
             handle: self.handle,
         }
@@ -377,6 +385,10 @@ impl Entry {
             Some((value, maximum)) => {
                 // `maximum` 没报（0）或者报成 1 时按 0..100 处理。
                 self.max = scale_max(u32::from(maximum));
+                // 上限换了（换线、驱动重报）的话，以前量到的下限可能就不成立了。
+                if self.min >= self.max {
+                    self.min = 0;
+                }
                 self.raw = u32::from(value);
                 self.readable = true;
                 self.misses = 0;
@@ -396,21 +408,37 @@ impl Entry {
 /// 参考实现直接把亮度当 0..100 用（`num.min(100)`）；绝大多数显示器报的
 /// `maximum` 也正好是 100，所以两种算法在这些机器上完全一致。
 /// 少数显示器上限不是 100（有的按 0..255 报），按比例换算才不会写越界。
-fn percent_of(raw: u32, max: u32) -> u32 {
-    let max = scale_max(max);
-    ((raw.min(max) as f32 / max as f32) * 100.0).round() as u32
+///
+/// **下限是量出来的，不是报的**（见 `Entry::min`）。显示器最暗那一档常常不是 0：
+/// ROG STRIX XG27AQNGV 的量程是 100..500。按 `0..max` 换算的话「拖到 0%」
+/// 写下去的 0 会被屏钳成 100、读回 20%、滑条自己弹回去；按 `min..max` 换算，
+/// 0% 才真的落在这台屏的最暗一档。
+fn percent_of(raw: u32, min: u32, max: u32) -> u32 {
+    let (min, max) = scale_range(min, max);
+    let raw = raw.clamp(min, max);
+    (((raw - min) as f32 / (max - min) as f32) * 100.0).round() as u32
 }
 
 /// 百分比换原始值，写回显示器用。
-fn raw_of(percent: u32, max: u32) -> u32 {
-    let max = scale_max(max);
-    ((percent.min(100) as f32 / 100.0) * max as f32).round() as u32
+fn raw_of(percent: u32, min: u32, max: u32) -> u32 {
+    let (min, max) = scale_range(min, max);
+    let span = (max - min) as f32;
+    min + ((percent.min(100) as f32 / 100.0) * span).round() as u32
 }
 
 /// 显示器报的上限：`0` / `1` 这种明显不是量程的值按 100 处理 ——
 /// 拿 1 当上限的话任何读数都会算成 100%，等于把亮度钉死在最大。
 fn scale_max(max: u32) -> u32 {
     if max <= 1 { 100 } else { max }
+}
+
+/// 把量程规整成能除的形状：上限走 `scale_max`，下限必须**严格小于**上限。
+/// 下限顶到上限（量错了、或者上限被重新报成很小的数）时退回 `0..max`，
+/// 不能让它把整个量程压成 0。
+fn scale_range(min: u32, max: u32) -> (u32, u32) {
+    let max = scale_max(max);
+    let min = if min >= max { 0 } else { min };
+    (min, max)
 }
 
 /// 读空之后隔多久补读：0.7s 起、每次翻倍、最多 20s 一次。
@@ -431,6 +459,10 @@ const RESCAN_CAP: Duration = Duration::from_secs(30);
 /// 上一条刚失败时立刻再发，几乎必然再失败 —— 所以重试之间必须留间隔，
 /// 光靠「多试几次」是不够的。
 const DDC_GAP: Duration = Duration::from_millis(40);
+
+/// 一笔写下去之后隔多久才回读：DDC 的写入要六十毫秒上下才在显示器那边生效，
+/// 回读太早读到的是旧值（会被当成「这台屏的下限」记错）。
+const DDC_SETTLE: Duration = Duration::from_millis(120);
 
 /// 第 `misses` 次读空之后，下一次补读等多久。
 fn retry_delay(misses: u32) -> Duration {
@@ -569,7 +601,7 @@ fn run_worker(commands: Receiver<DisplayCommand>, events: async_channel::Sender<
                     if all_blind(&entries) {
                         // 一台都读不出来：重扫（空列表没有句柄可补；有句柄但全读
                         // 不出，那批句柄多半已经死了，见 `all_blind`）。
-                        entries = scan(&events);
+                        entries = rescan(&entries, &events);
                         empty_misses = if all_blind(&entries) {
                             empty_misses.saturating_add(1)
                         } else {
@@ -591,14 +623,14 @@ fn run_worker(commands: Receiver<DisplayCommand>, events: async_channel::Sender<
                 if now >= hdr_at {
                     hdr_at = now + HDR_POLL;
                     if hdr_changed(&entries) {
-                        entries = scan(&events);
+                        entries = rescan(&entries, &events);
                         empty_misses = 0;
                     }
                 }
             }
             Some(DisplayCommand::Shutdown) => return,
             Some(DisplayCommand::Refresh) => {
-                entries = scan(&events);
+                entries = rescan(&entries, &events);
                 empty_misses = 0;
             }
             // 面板开着期间的定时对表：外部（显示器按键 / 别的软件）改过亮度，
@@ -607,14 +639,22 @@ fn run_worker(commands: Receiver<DisplayCommand>, events: async_channel::Sender<
                 if all_blind(&entries) {
                     // 一条都读不通：说明句柄已经废了（换线 / 显示器刚醒），
                     // 重读没意义，老老实实重扫一次。
-                    entries = scan(&events);
+                    entries = rescan(&entries, &events);
                     empty_misses = 0;
                 } else {
                     reread_readable(&mut entries);
                     if crate::platform::hotkey::trace_enabled() {
                         let line = entries
                             .iter()
-                            .map(|entry| format!("{}={}/{}", entry.key, entry.raw, entry.max))
+                            .map(|entry| {
+                                format!(
+                                    "{}={}/{}={}%",
+                                    entry.key,
+                                    entry.raw,
+                                    entry.max,
+                                    percent_of(entry.raw, entry.min, entry.max)
+                                )
+                            })
                             .collect::<Vec<_>>()
                             .join(" ");
                         crate::platform::hotkey::trace(&format!("Reread -> {line}"));
@@ -632,10 +672,17 @@ fn run_worker(commands: Receiver<DisplayCommand>, events: async_channel::Sender<
                     return;
                 };
                 refresh_after |= refresh;
+                // 这一轮真正写下去的档位（key / 百分比 / 实际写下去的原始值）：
+                // 写完要拿来回读、比对这台屏的下限。
+                let mut written: Vec<(String, u32, u32)> = Vec::new();
                 loop {
                     // 攒下的每一台都写掉，一台都不能少。
                     for (key, value) in pending.iter() {
-                        apply(&mut entries, key, *value);
+                        if let Some(raw) = apply(&mut entries, key, *value) {
+                            // 同一个 key 只留最后一档：前面几档早就被顶掉了。
+                            written.retain(|(known, _, _)| known != key);
+                            written.push((key.clone(), *value, raw));
+                        }
                         // 先把新值回给界面：DDC 写入有延迟，等下一次读回再刷新会明显滞后。
                         emit(&events, &entries);
                     }
@@ -651,8 +698,13 @@ fn run_worker(commands: Receiver<DisplayCommand>, events: async_channel::Sender<
                         break;
                     }
                 }
+                // 落定后回读一次：显示器可能把写不下去的低值抬到了自己的下限，
+                // 量到了就按新量程重写，否则滑条停在 0% 而画面没动。
+                if !written.is_empty() && settle_floors(&mut entries, &written) {
+                    emit(&events, &entries);
+                }
                 if refresh_after {
-                    entries = scan(&events);
+                    entries = rescan(&entries, &events);
                     empty_misses = 0;
                 }
             }
@@ -722,6 +774,23 @@ fn is_internal_panel(
     embedded.iter().any(|known| known.eq_ignore_ascii_case(device)) || ddc_seen == 0
 }
 
+/// 重新枚举一遍，但把已经量到的下限带过去。
+///
+/// 下限是实测出来的硬件事实（见 `Entry::min`），重扫一次不该忘 —— 忘了下次拖到
+/// 0 又要写一次会被钳的值，那一笔会让「0%」短暂落空。
+fn rescan(old: &[Entry], events: &async_channel::Sender<DisplayEvent>) -> Vec<Entry> {
+    let mut fresh = scan(events);
+    for entry in fresh.iter_mut() {
+        if let Some(known) = old.iter().find(|known| known.key == entry.key) {
+            // 上限可能已经变了，量到的下限不成立就别带。
+            if known.min < entry.max {
+                entry.min = known.min;
+            }
+        }
+    }
+    fresh
+}
+
 fn scan(events: &async_channel::Sender<DisplayEvent>) -> Vec<Entry> {
     let screens = crate::platform::monitors::screens();
     // DDC 那边的句柄类型是 `winapi` 的，和 `windows` 的不是一个东西 —— 拿它的
@@ -773,6 +842,7 @@ fn scan(events: &async_channel::Sender<DisplayEvent>) -> Vec<Entry> {
                             key,
                             name,
                             max: 100,
+                            min: 0,
                             raw: 0,
                             readable: false,
                             misses: 0,
@@ -816,6 +886,8 @@ fn scan(events: &async_channel::Sender<DisplayEvent>) -> Vec<Entry> {
             key: format!("{index}:{name}"),
             name,
             max: 100,
+            // 背光走的是 `\\.\LCD` 的索引，0 就是真正的最暗，没有下限可量。
+            min: 0,
             raw: 0,
             readable: false,
             misses: 0,
@@ -994,7 +1066,7 @@ pub fn diag_report() -> String {
     for entry in &entries {
         let _ = writeln!(
             out,
-            "  name={:?} key={:?} 通道={} 可读={} 值={}/{} HDR={} handle=0x{:X}",
+            "  name={:?} key={:?} 通道={} 可读={} 值={}/{}（量程 {}..{}） HDR={} handle=0x{:X}",
             entry.name,
             entry.key,
             match entry.channel {
@@ -1003,6 +1075,8 @@ pub fn diag_report() -> String {
             },
             entry.readable,
             entry.raw,
+            percent_of(entry.raw, entry.min, entry.max),
+            entry.min,
             entry.max,
             entry.hdr,
             entry.handle
@@ -1056,22 +1130,25 @@ fn read_stable(monitor: &mut Monitor) -> Option<(u16, u16)> {
     last
 }
 
-/// 把某个 key 的亮度写下去；写成功才更新本地缓存。
-fn apply(entries: &mut [Entry], key: &str, percent: u32) {
-    let Some(entry) = entries.iter_mut().find(|entry| entry.key == key) else {
-        return;
-    };
+/// 把某个 key 的亮度写下去；写成功返回**实际写下去的原始值**。
+fn apply(entries: &mut [Entry], key: &str, percent: u32) -> Option<u32> {
+    let entry = entries.iter_mut().find(|entry| entry.key == key)?;
     // 开着 HDR 的屏不让写：写下去画面不变，界面却显示「已调到 40%」，等于骗人。
     // （界面那边本来就按 `adjustable()` 禁掉了，这里是第二道闸。）
     if entry.hdr {
-        return;
+        return None;
     }
     // 上一次扫描没读到，不代表这台不能写：写之前先补读一次。
     // （显示器刚醒、显卡刚初始化完的那一下读不到很正常，直接放弃就是「拖不动」。）
     if !entry.readable && !entry.reread() {
-        return;
+        return None;
     }
-    let raw = raw_of(percent, entry.max);
+    write_percent(entry, percent)
+}
+
+/// 按这台屏当前的量程写一个百分比；写成功返回实际写下去的原始值。
+fn write_percent(entry: &mut Entry, percent: u32) -> Option<u32> {
+    let raw = raw_of(percent, entry.min, entry.max);
     let written = match &mut entry.channel {
         Channel::Ddc(monitor) => monitor
             .set_vcp_feature(VCP_BRIGHTNESS, raw as u16)
@@ -1080,7 +1157,121 @@ fn apply(entries: &mut [Entry], key: &str, percent: u32) {
     };
     if written {
         entry.raw = raw;
+        Some(raw)
+    } else {
+        None
     }
+}
+
+/// 写完之后等一等，回读看显示器有没有把值抬上来；量到下限就按新量程重写一次。
+///
+/// 显示器的最暗一档常常不是 0：把 0 写进 VCP 0x10 会被它钳到下限，落定后读回来
+/// 是个大于 0 的值 —— 那就是这台屏的实测下限。**量到了必须重写**，否则滑条停在
+/// 0% 而画面一点没动，「亮度调到 0 但实际没变化」就是这么来的。
+///
+/// 返回有没有重写过（重写过要再 `emit` 一次给界面）。
+fn settle_floors(entries: &mut [Entry], written: &[(String, u32, u32)]) -> bool {
+    // 一条都不值得等就别等 —— 这一步要两百毫秒上下，拖滑条时白白拖慢手感。
+    let mut todo: Vec<(&String, u32, u32)> = Vec::new();
+    for (key, percent, raw) in written {
+        if let Some(entry) = entries.iter().find(|entry| entry.key == *key) {
+            if needs_settle(entry, *raw) {
+                todo.push((key, *percent, *raw));
+            }
+        }
+    }
+    if todo.is_empty() {
+        return false;
+    }
+    // DDC 写要六十毫秒上下才在显示器那边生效，回读太早会读到旧值。
+    std::thread::sleep(DDC_SETTLE);
+    let mut rewritten = false;
+    for (key, percent, raw) in todo {
+        let Some(entry) = entries.iter_mut().find(|entry| entry.key == *key) else {
+            continue;
+        };
+        if !entry.reread() {
+            continue;
+        }
+        let first = entry.raw;
+        // 两次读到同一个值才算落定：一次可能正好卡在渐变中间。
+        std::thread::sleep(DDC_GAP);
+        if !entry.reread() || entry.raw != first {
+            continue;
+        }
+        let Some(floor) = floor_from_readback(entry.raw, raw, entry.max) else {
+            continue;
+        };
+        if crate::platform::hotkey::trace_enabled() {
+            crate::platform::hotkey::trace(&format!(
+                "亮度疑似下限：{} 写 {raw} 读回 {floor}（量程 {}..{}），再往下试一档确认",
+                entry.key, entry.min, entry.max
+            ));
+        }
+        // 再往下写一档确认：真是下限的话写 `floor - 1` 读回来还得是 floor；
+        // 读回来更低说明刚才那笔只是回读滞后，不能把它当下限（否则 0% 会停在
+        // 一个根本不是最暗的档位上）。
+        if !confirm_floor(entry, floor) {
+            continue;
+        }
+        entry.min = floor;
+        if crate::platform::hotkey::trace_enabled() {
+            crate::platform::hotkey::trace(&format!(
+                "亮度下限：{} = {}（量程 {}..{}）",
+                entry.key, entry.min, entry.min, entry.max
+            ));
+        }
+        if write_percent(entry, percent).is_some() {
+            rewritten = true;
+        }
+    }
+    rewritten
+}
+
+/// 往「疑似下限」再下一档写一次，看显示器是不是真钳在那儿。
+fn confirm_floor(entry: &mut Entry, floor: u32) -> bool {
+    let probe = floor.saturating_sub(1);
+    if probe == floor {
+        return false;
+    }
+    let wrote = match &mut entry.channel {
+        Channel::Ddc(monitor) => monitor
+            .set_vcp_feature(VCP_BRIGHTNESS, probe as u16)
+            .is_ok(),
+        Channel::Backlight(backlight) => backlight.write(probe as u16),
+    };
+    if !wrote {
+        return false;
+    }
+    std::thread::sleep(DDC_SETTLE);
+    entry.reread() && entry.raw == floor
+}
+
+/// 这一笔写下去有没有可能被显示器钳到下限，值得等一趟回读。
+///
+/// 只有写到量程下四分之一才可能被钳；已经量到过下限、而这一笔又写在下限之上，
+/// 就不可能被钳。
+fn needs_settle(entry: &Entry, written_raw: u32) -> bool {
+    if written_raw.saturating_mul(4) > entry.max {
+        return false;
+    }
+    if entry.min > 0 && written_raw >= entry.min {
+        return false;
+    }
+    true
+}
+
+/// 纯换算：这次回读有没有给出下限。
+///
+/// VCP 0x10 只报上限，下限只能这么量：写下去的比读回来的小，说明显示器把值
+/// 抬到了自己最暗那一档。两道理性闸 —— 下限不该高过半个量程（多半是回读还没
+/// 落定），也不该顶到上限（那说明这屏压根不接收写入）。
+fn floor_from_readback(seen: u32, asked: u32, max: u32) -> Option<u32> {
+    let max = scale_max(max);
+    if seen <= asked || seen >= max || seen > max / 2 {
+        return None;
+    }
+    Some(seen)
 }
 
 fn emit(events: &async_channel::Sender<DisplayEvent>, entries: &[Entry]) {
@@ -1092,7 +1283,8 @@ fn emit(events: &async_channel::Sender<DisplayEvent>, entries: &[Entry]) {
 mod tests {
     use super::{
         DisplayCommand, RESCAN_CAP, RESCAN_FIRST, RETRY_CAP, RETRY_FIRST, display_name,
-        is_internal_panel, merge_pending, percent_of, raw_of, rescan_delay, retry_delay,
+        floor_from_readback, is_internal_panel, merge_pending, percent_of, raw_of, rescan_delay,
+        retry_delay,
     };
     use std::sync::mpsc::channel;
 
@@ -1225,26 +1417,70 @@ mod tests {
     #[test]
     fn percent_and_raw_round_trip_on_hundred() {
         for percent in [0u32, 1, 17, 50, 99, 100] {
-            assert_eq!(percent_of(raw_of(percent, 100), 100), percent);
+            assert_eq!(percent_of(raw_of(percent, 0, 100), 0, 100), percent);
         }
-        assert_eq!(raw_of(0, 100), 0);
-        assert_eq!(raw_of(100, 100), 100);
+        assert_eq!(raw_of(0, 0, 100), 0);
+        assert_eq!(raw_of(100, 0, 100), 100);
     }
 
     #[test]
     fn non_hundred_maximum_is_scaled() {
         // 按 0..255 报上限的显示器：写 50% 就是 128，读回来还是 50%。
-        assert_eq!(raw_of(50, 255), 128);
-        assert_eq!(percent_of(128, 255), 50);
-        assert_eq!(percent_of(255, 255), 100);
+        assert_eq!(raw_of(50, 0, 255), 128);
+        assert_eq!(percent_of(128, 0, 255), 50);
+        assert_eq!(percent_of(255, 0, 255), 100);
         // 上限是 0（显示器没报）时按 0..100 处理，不会除零。
-        assert_eq!(percent_of(37, 0), 37);
-        assert_eq!(raw_of(37, 0), 37);
+        assert_eq!(percent_of(37, 0, 0), 37);
+        assert_eq!(raw_of(37, 0, 0), 37);
         // 上限报成 1 也不能当量程，否则任何读数都会被算成 100%。
-        assert_eq!(percent_of(37, 1), 37);
+        assert_eq!(percent_of(37, 0, 1), 37);
         // 超出上限的百分比按上限截断，绝不写越界。
-        assert_eq!(raw_of(140, 80), 80);
-        assert_eq!(percent_of(140, 80), 100);
+        assert_eq!(raw_of(140, 0, 80), 80);
+        assert_eq!(percent_of(140, 0, 80), 100);
+    }
+
+    /// 量到下限之后，0% 落在下限而不是 0 —— 这正是「拖到 0 弹回 20%」那条 bug。
+    /// 实测 ROG STRIX XG27AQNGV：量程 100..500。
+    #[test]
+    fn floor_is_where_zero_percent_lands() {
+        assert_eq!(raw_of(0, 100, 500), 100);
+        assert_eq!(raw_of(20, 100, 500), 180);
+        assert_eq!(raw_of(100, 100, 500), 500);
+        // 显示器把 0 钳到 100，读回来必须是 0%，不是 20%。
+        assert_eq!(percent_of(100, 100, 500), 0);
+        assert_eq!(percent_of(180, 100, 500), 20);
+        assert_eq!(percent_of(500, 100, 500), 100);
+        // 低于下限的读数（钳之前那一瞬间）也按 0% 算，不出负数。
+        assert_eq!(percent_of(0, 100, 500), 0);
+        // 每一档来回都对得上，滑条不会跳。
+        for percent in [0u32, 1, 25, 50, 75, 99, 100] {
+            assert_eq!(percent_of(raw_of(percent, 100, 500), 100, 500), percent);
+        }
+    }
+
+    /// 下限量歪了不能把量程压死：顶到上限就退回 0..max。
+    #[test]
+    fn broken_floor_falls_back_to_zero() {
+        assert_eq!(raw_of(0, 500, 500), 0);
+        assert_eq!(percent_of(0, 500, 500), 0);
+        assert_eq!(raw_of(50, 900, 500), 250);
+    }
+
+    /// 只有「写下去被抬上来」才认下限：照写了、顶到上限、或者高过半个量程都不认。
+    #[test]
+    fn floor_is_only_learned_from_a_clamped_write() {
+        // 写 0 读回 100：显示器把它钳到了最暗那一档 —— 这就是下限。
+        assert_eq!(floor_from_readback(100, 0, 500), Some(100));
+        assert_eq!(floor_from_readback(110, 50, 500), Some(110));
+        // 照写了（读回不大于写入）不是下限。
+        assert_eq!(floor_from_readback(250, 300, 500), None);
+        assert_eq!(floor_from_readback(250, 250, 500), None);
+        // 顶到上限、或者高过半个量程：都不认，宁可当没量到。
+        assert_eq!(floor_from_readback(500, 0, 500), None);
+        assert_eq!(floor_from_readback(400, 0, 500), None);
+        // 上限没报（按 100 算）时，半个量程就是 50。
+        assert_eq!(floor_from_readback(40, 0, 0), Some(40));
+        assert_eq!(floor_from_readback(60, 0, 0), None);
     }
 
     /// 读不到时的补读间隔：第一档要快（用户正盯着「不支持」），之后指数退避，封顶。
