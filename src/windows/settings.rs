@@ -315,6 +315,7 @@ fn page_fields(page: Page) -> &'static [&'static str] {
             "panel_x_percent",
             "panel_y_percent",
             "vertical_app_names",
+            "click_app_icon_mute",
             "vertical_height",
             "panel_font",
             "panel_font_size",
@@ -15630,7 +15631,23 @@ impl Settings {
         // 中间隔着一整串托盘设置的话，找宽度 / 特效要往下翻很久。
         let panel_section = self.section(lang.pick("面板", "Panel"), "monitor", {
             // 宽度 / 行高只对横排有意义，竖向高度 / 应用名只对竖排有意义 —— 只摆那几条能用的。
-            let mut rows = vec![layout_row];
+            let store = self.config.clone();
+            let icon_mute = self.toggle_row(
+                "flyout-click-app-icon-mute",
+                lang.pick("点击应用图标静音", "Click app icons to mute"),
+                lang.pick(
+                    "横排和竖排均可左键点击应用图标，再点一次取消静音",
+                    "Left-click an app icon in either layout to mute it. Click again to unmute.",
+                ),
+                config.click_app_icon_mute,
+                move |window, cx| {
+                    let _ = store.borrow_mut().update(|cfg| {
+                        cfg.click_app_icon_mute = !cfg.click_app_icon_mute;
+                    });
+                    refresh_ui(window, cx);
+                },
+            );
+            let mut rows = vec![layout_row, icon_mute];
             if config.panel_layout.is_vertical() {
                 rows.push(vertical_height);
                 rows.push(vertical_names);

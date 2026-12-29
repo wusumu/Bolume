@@ -5831,6 +5831,9 @@ pub struct Config {
     /// 还不如只留图标认脸。
     pub vertical_app_names: bool,
 
+    /// 横排、竖排共用；不影响设备图标和独立的静音按钮。
+    pub click_app_icon_mute: bool,
+
     /// 竖向排版的面板高度（逻辑像素）。**0 = 自动**（按内容算，默认）。
     ///
     /// 显式写数字就按它来，推子把多出来的高度吃掉 —— 调音台那种长推子。
@@ -6143,6 +6146,7 @@ impl Default for Config {
             panel_x_percent: 100.0,
             panel_y_percent: 100.0,
             vertical_app_names: false,
+            click_app_icon_mute: true,
             vertical_height: 0,
             footer: FooterConfig::default(),
             // 快捷键默认全部为空，由用户自己录。
@@ -10666,6 +10670,9 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.panel_layout, PanelLayout::Horizontal);
         assert!(!config.vertical_app_names, "竖向默认不写应用名");
+        assert!(config.click_app_icon_mute);
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert!(legacy.click_app_icon_mute);
         assert_eq!(config.brightness.panel_layout, PanelLayout::Horizontal);
         assert_eq!(config.brightness.name_mode, DisplayNameMode::Number);
 
@@ -10678,6 +10685,7 @@ mod tests {
         let mut config = Config::default();
         config.panel_layout = PanelLayout::Vertical;
         config.vertical_app_names = true;
+        config.click_app_icon_mute = false;
         config.brightness.panel_layout = PanelLayout::Vertical;
         config.brightness.name_mode = DisplayNameMode::FullName;
         let text = serde_json::to_string(&config).expect("序列化");
@@ -10686,6 +10694,7 @@ mod tests {
         let back: Config = serde_json::from_str(&text).expect("反序列化");
         assert_eq!(back.panel_layout, PanelLayout::Vertical);
         assert!(back.vertical_app_names);
+        assert!(!back.click_app_icon_mute);
         assert_eq!(back.brightness.panel_layout, PanelLayout::Vertical);
         assert_eq!(back.brightness.name_mode, DisplayNameMode::FullName);
     }

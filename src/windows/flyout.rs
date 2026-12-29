@@ -2692,13 +2692,15 @@ impl Flyout {
             && self.config.borrow().get().app_loudness_override(&app.key) == Some(true);
         let icon_element = with_app_badges(icon_element, app.is_routed(), loud_badge);
 
-        let mute = self.mute_button(format!("app-mute-{key}"), muted, 26.0, move |_, _| {
+        // 两个入口共享同一份静音预判，交替连点也按最近一次操作切换。
+        let toggle = move |_: &mut Window, _: &mut App| {
             let want = toggle_muted(&mute_slot, &mute_key, muted);
             engine_for_mute.send(AudioCommand::SetAppMute {
                 key: key_for_mute.clone(),
                 muted: want,
             });
-        });
+        };
+        let mute = self.mute_button(format!("app-mute-{key}"), muted, 26.0, toggle.clone());
 
         let slider = VolumeSlider::new(
             SharedString::from(format!("app-volume-{key}")),
@@ -2787,10 +2789,13 @@ impl Flyout {
             self.app_name(&key, name.clone(), name_color, window, cx)
         };
         // 名字栏放不下就只剩省略号，图标这边再给一个入口：停 400ms 出全名。
-        let icon_element = self.icon_with_tip(
-            format!("app-icon-tip-{key}"),
+        let icon_element = self.channel_icon(
+            format!("app-icon-{key}"),
             icon_element,
+            muted,
             Some(name.clone()),
+            self.cfg().click_app_icon_mute && !self.renaming(&key),
+            toggle,
             cx,
         );
 
@@ -2955,6 +2960,7 @@ impl Flyout {
         element: AnyElement,
         muted: bool,
         tip: Option<String>,
+        clickable: bool,
         on_click: impl Fn(&mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2970,21 +2976,23 @@ impl Flyout {
 
         div()
             .id(SharedString::from(id))
-            .size(self.su(V_ICON_ROW))
+            .flex_none()
+            // 横排沿用图标本身的大小，不挤占应用名和滑条。
+            .when(self.cfg().panel_layout.is_vertical(), |s| s.size(self.su(V_ICON_ROW)))
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(5.))
-            .cursor_pointer()
             .when(muted, |style| style.opacity(0.55))
-            .hover(|style| style.bg(theme::surface_hover()))
             .when_some(hover, |style, listener| style.on_hover(listener))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                on_click(window, cx);
-                // 竖排的图标是自己画的一层，不刷新就要等下一帧快照才变
-                // —— 而音频线程写静音时可能正卡着几百毫秒。
-                window.refresh();
+            .when(clickable, |s| {
+                s.cursor_pointer()
+                    .hover(|style| style.bg(theme::surface_hover()))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_click(window, cx);
+                        window.refresh();
+                    })
             })
             .child(element)
             .into_any_element()
@@ -3096,33 +3104,6 @@ impl Flyout {
             });
         })
         .detach();
-    }
-
-    /// 给一颗图标加「悬停 400ms 显示全名」的监听。
-    ///
-    /// 只包一层，不加任何内边距 / 尺寸：横排的图标在行里是 flex 的，多一层壳子
-    /// 如果自己撑大，整行宽度就会跟着变。
-    fn icon_with_tip(
-        &self,
-        id: String,
-        element: AnyElement,
-        name: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(name) = name else {
-            return element;
-        };
-        div()
-            .id(SharedString::from(id))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                this.watch_hover_tip(&name, *hovered, window, cx);
-            }))
-            .child(element)
-            .into_any_element()
     }
 
     /// 收起提示：面板藏起来、或者有菜单弹出来的时候用。
@@ -3539,6 +3520,7 @@ impl Flyout {
             muted,
             // 设备那一格只有一张图标，名字就贴在旁边，不用提示。
             None,
+            true, // 设备图标不受应用开关影响。
             move |_, _| {
                 let want = toggle_muted(&mute_slot, &mute_key, muted);
                 engine_for_mute.send(AudioCommand::SetDeviceMute {
@@ -3773,6 +3755,7 @@ impl Flyout {
             icon_element,
             muted,
             Some(tip_name),
+            self.cfg().click_app_icon_mute && !self.renaming(&key),
             move |_, _| {
                 let want = toggle_muted(&mute_slot, &mute_key, muted);
                 engine_for_mute.send(AudioCommand::SetAppMute {
