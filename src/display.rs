@@ -779,7 +779,7 @@ fn is_internal_panel(
 /// 下限是实测出来的硬件事实（见 `Entry::min`），重扫一次不该忘 —— 忘了下次拖到
 /// 0 又要写一次会被钳的值，那一笔会让「0%」短暂落空。
 fn rescan(old: &[Entry], events: &async_channel::Sender<DisplayEvent>) -> Vec<Entry> {
-    let mut fresh = scan(events);
+    let mut fresh = scan();
     for entry in fresh.iter_mut() {
         if let Some(known) = old.iter().find(|known| known.key == entry.key) {
             // 上限可能已经变了，量到的下限不成立就别带。
@@ -788,19 +788,20 @@ fn rescan(old: &[Entry], events: &async_channel::Sender<DisplayEvent>) -> Vec<En
             }
         }
     }
+    // **必须等把 `min` 接回来再报给界面**：`scan` 里刚读到的 `raw` 还停在最暗那一档
+    // （比如 raw=100 / max=500），这时 `min` 还是 0 的话换算出来是 20% —— 面板一弹
+    // 就收到一份 20% 的列表，看着像「关掉面板重开，亮度自己弹回 20%」。
+    emit(events, &fresh);
     fresh
 }
 
-fn scan(events: &async_channel::Sender<DisplayEvent>) -> Vec<Entry> {
+fn scan() -> Vec<Entry> {
     let screens = crate::platform::monitors::screens();
     // DDC 那边的句柄类型是 `winapi` 的，和 `windows` 的不是一个东西 —— 拿它的
     // 枚举结果按值（`isize`）和上面那份对号，不必在两种句柄之间转换。
     let hmons: Vec<(isize, _)> = match ddc_winapi::enumerate_monitors() {
         Ok(list) => list.into_iter().map(|hmon| (hmon as isize, hmon)).collect(),
-        Err(error) => {
-            let _ = events.send_blocking(DisplayEvent::Error(format!("无法枚举显示器：{error}")));
-            return Vec::new();
-        }
+        Err(_) => return Vec::new(),
     };
     let hdr_screens = hdr_screens();
     // 内嵌接口的源：内置屏的**候选**，不是结论。厂商驱动会把外接 DisplayPort
@@ -907,7 +908,6 @@ fn scan(events: &async_channel::Sender<DisplayEvent>) -> Vec<Entry> {
         backlight_taken = true;
     }
     remember_screens(&handles, &screens);
-    emit(events, &entries);
     entries
 }
 
@@ -1054,14 +1054,7 @@ pub fn diag_report() -> String {
     let _ = writeln!(out, "\n── 背光与显示路径\n{}", crate::platform::backlight::diag_report());
 
     // 真的跑一遍生产用的 `scan`：界面拿到的就是这一份。
-    let (events, receiver) = async_channel::bounded(8);
-    let entries = scan(&events);
-    drop(events);
-    while let Ok(event) = receiver.try_recv() {
-        if let DisplayEvent::Error(message) = event {
-            let _ = writeln!(out, "\n[scan 报错] {message}");
-        }
-    }
+    let entries = scan();
     let _ = writeln!(out, "── 最终条目（亮度面板与设置页看到的就是这些）");
     for entry in &entries {
         let _ = writeln!(

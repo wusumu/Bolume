@@ -3308,22 +3308,22 @@ fn adjust_zone_brightness(cx: &mut App, step: i32, horizontal: bool) {
     }
 }
 
-/// 按配置算好滚轮热区的**物理像素**矩形，交给低级鼠标钩子线程。
+/// 滚轮热区的几何：按配置算成**物理像素**矩形（和 `WH_MOUSE_LL` 的
+/// `MSLLHOOKSTRUCT.pt` 同一个坐标系），交给低级鼠标钩子线程。
 ///
-/// 钩子拿到的 `MSLLHOOKSTRUCT.pt` 是**虚拟化（逻辑）坐标**：低级鼠标钩子跑在
-/// DPI-unaware 的上下文里，实测量到 1919，而这块屏物理是 2560 宽。所以几何
-/// 一律用 `MonitorInfo.bounds`（已经除过缩放比的逻辑矩形），厚度也直接是逻辑
-/// 像素 —— 拿 `physical` 那样比，热区会整块偏出去。
+/// 钩子给的点是「每显示器 DPI 感知」的物理坐标（MSLLHOOKSTRUCT 文档原话：
+/// *per-monitor-aware screen coordinates*），不随进程的 DPI 感知变。以前这里
+/// 用的是 `MonitorInfo.bounds`（已经除过缩放比的逻辑矩形），在 150% 缩放下
+/// 热区整块缩到屏幕左上 2/3：右边缘、底边缘永远滚不到，左边缘只有上半截能中。
+/// 所以几何一律从 `bounds_px` 来，厚度（逻辑像素）也按这块屏自己的 `scale`
+/// 换成物理像素再算。
 ///
 /// 什么时候调用：启动、配置生效（应用 / 确定 / 取消）、显示器变化。钩子线程
 /// 不读配置，全靠这份快照。
 pub fn refresh_wheel_zones(cfg: &crate::config::Config) {
-    use crate::config::WheelZoneMode;
-    use crate::platform::mouse_wheel::{ZoneBox, clear_zones, set_zones};
-
     let zone = &cfg.wheel_zone;
     if !zone.enabled {
-        clear_zones();
+        crate::platform::mouse_wheel::clear_zones();
         return;
     }
     let list = crate::platform::monitors::monitors();
@@ -3332,10 +3332,10 @@ pub fn refresh_wheel_zones(cfg: &crate::config::Config) {
         .find(|info| info.is_primary)
         .or_else(|| list.first())
     else {
-        clear_zones();
+        crate::platform::mouse_wheel::clear_zones();
         return;
     };
-    let picked: Vec<&crate::platform::monitors::MonitorInfo> = if zone.all_monitors {
+    let picked: Vec<_> = if zone.all_monitors {
         list.iter().collect()
     } else if zone.monitor == 0 {
         vec![primary]
@@ -3343,16 +3343,37 @@ pub fn refresh_wheel_zones(cfg: &crate::config::Config) {
         vec![list.get(zone.monitor as usize - 1).unwrap_or(primary)]
     };
 
+    let screens: Vec<((f32, f32, f32, f32), f32)> = picked
+        .iter()
+        .map(|info| (info.bounds_px, info.scale))
+        .collect();
+    let boxes = wheel_zone_boxes(zone, &screens);
+    crate::platform::mouse_wheel::set_zones(true, zone.horizontal, zone.swallow, boxes);
+}
+
+/// `wheel_zone_boxes` 的纯几何：`screens` 是每块屏的 `(物理像素 bounds, 缩放比)`。
+///
+/// 单独拎出来是为了能单测 —— 尤其是「150% 缩放下右/下边缘的框要贴到物理
+/// 2560 / 1600」这一条，不测就会被人再改回逻辑坐标。
+pub(crate) fn wheel_zone_boxes(
+    zone: &crate::config::WheelZone,
+    screens: &[((f32, f32, f32, f32), f32)],
+) -> Vec<crate::platform::mouse_wheel::ZoneBox> {
+    use crate::config::WheelZoneMode;
+    use crate::platform::mouse_wheel::ZoneBox;
+
     let mut boxes = Vec::new();
-    for info in picked {
-        let (x, y, w, h) = info.bounds;
+    for &((x, y, w, h), scale) in screens {
         if w <= 0.0 || h <= 0.0 {
             continue;
         }
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         match zone.mode {
             WheelZoneMode::Edges => {
                 use crate::config::WheelZoneEdge;
-                let thick = (zone.thickness as f32).clamp(1.0, w.min(h) / 2.0);
+                // 配置里的厚度是逻辑像素：125% / 150% 下要按这块屏的缩放比放大，
+                // 不然同样写 24 在 150% 的屏上手感只有 16。
+                let thick = (zone.thickness as f32 * scale).clamp(1.0, w.min(h) / 2.0);
                 // 顺序 = 边角打架时的优先级：上、下、左、右。push 的顺序就是
                 // `zone_hit` 里 `find` 的顺序，横边先认，见那边的注释。
                 if zone.edges.top {
@@ -3407,7 +3428,7 @@ pub fn refresh_wheel_zones(cfg: &crate::config::Config) {
             }
         }
     }
-    set_zones(true, zone.horizontal, zone.swallow, boxes);
+    boxes
 }
 
 /// 托盘右键菜单。
@@ -4511,5 +4532,51 @@ mod tests {
     fn unknown_display_passes_through() {
         let mut map = HashMap::new();
         assert_eq!(resolve_brightness(&mut map, "1:STRIX", 55), 55);
+    }
+
+    /// 150% 缩放（2560×1600 物理）下热区必须贴着**物理**边：右边缘到 2560、
+    /// 底边缘到 1600，厚度按缩放比放大成物理像素（24 逻辑 → 36 物理）。
+    /// 回归的是「右边缘 / 底边缘滚轮无响应、左边缘只有上 2/3 能中」。
+    #[test]
+    fn wheel_zone_boxes_use_physical_pixels_at_150_percent() {
+        use super::wheel_zone_boxes;
+        use crate::config::{WheelZone, WheelZoneEdge, WheelZoneTarget};
+        let mut zone = WheelZone::default();
+        zone.enabled = true;
+        zone.thickness = 24;
+        zone.edges.top = false;
+        zone.edges.bottom = false;
+        zone.edges.left = true;
+        zone.edges.right = true;
+        zone.target = WheelZoneTarget::Volume;
+        zone.edge_targets.left = Some(WheelZoneTarget::Brightness);
+        zone.edge_targets.right = Some(WheelZoneTarget::Volume);
+        let boxes = wheel_zone_boxes(&zone, &[((0.0, 0.0, 2560.0, 1600.0), 1.5)]);
+        assert_eq!(boxes.len(), 2);
+        let left = boxes[0];
+        assert_eq!((left.left, left.top, left.right, left.bottom), (0.0, 0.0, 36.0, 1600.0));
+        assert_eq!(left.target, WheelZoneTarget::Brightness);
+        let right = boxes[1];
+        assert_eq!((right.left, right.top, right.right, right.bottom), (2524.0, 0.0, 2560.0, 1600.0));
+        assert_eq!(right.target, WheelZoneTarget::Volume);
+    }
+
+    /// 区域模式按物理屏幕的比例铺：右下角四分之一在 2560×1600 上就是
+    /// x 1280..2560、y 800..1600，不是逻辑的 853..1707 / 533..1067。
+    #[test]
+    fn wheel_zone_rect_scales_with_physical_bounds() {
+        use super::wheel_zone_boxes;
+        use crate::config::{WheelZone, WheelZoneMode};
+        let mut zone = WheelZone::default();
+        zone.enabled = true;
+        zone.mode = WheelZoneMode::Rect;
+        zone.rect_x = 0.5;
+        zone.rect_y = 0.5;
+        zone.rect_w = 0.5;
+        zone.rect_h = 0.5;
+        let boxes = wheel_zone_boxes(&zone, &[((0.0, 0.0, 2560.0, 1600.0), 1.5)]);
+        assert_eq!(boxes.len(), 1);
+        let b = boxes[0];
+        assert_eq!((b.left, b.top, b.right, b.bottom), (1280.0, 800.0, 2560.0, 1600.0));
     }
 }

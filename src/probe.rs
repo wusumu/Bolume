@@ -302,6 +302,16 @@ pub fn run_bt() {
     println!("已发送 ms-controlcenter:bluetooth");
 }
 
+/// 探针：系统 AEP 里到底列了哪些蓝牙端点（名字 / 协议 / 连没连）。
+///
+/// 托盘提示「蓝牙鼠标不显示」这种问题只看这一份：先确认系统那边有没有这台设备、
+/// 再确认它落在经典还是 LE 那条查询里。
+pub fn run_bt_list() {
+    print!("{}", crate::platform::radio::dump_bt_endpoints());
+    let info = crate::platform::radio::link_info();
+    println!("link_info().bt_devices = {:?}", info.bt_devices);
+}
+
 /// 探针：把面板悬停卡片要用的连接信息原样打出来。
 ///
 /// 卡片上写的 SSID、信号格数、IPv4、已连接蓝牙设备，都出自

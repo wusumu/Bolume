@@ -47,6 +47,15 @@ pub struct MonitorInfo {
     /// 「从任务栏后面滑出来」的动画要拿它算起点：窗口顶边贴到屏幕底，才真的是
     /// 整块卡片都在屏幕外，而不是卡在工作区底边上凭空冒出来。
     pub bounds: (f32, f32, f32, f32),
+    /// 整块屏幕（**物理像素**）：x、y、宽、高。没除过缩放比。
+    ///
+    /// 低级鼠标钩子（`WH_MOUSE_LL`）给的 `MSLLHOOKSTRUCT.pt` 是「每显示器 DPI
+    /// 感知」的物理坐标（微软文档原话），不会跟着进程的 DPI 感知变。所以滚轮
+    /// 热区那种要跟钩子坐标直接比的地方必须用这份；用 `bounds` 在 150% 缩放下
+    /// 整块热区会缩到左上 2/3，右边缘和底边缘永远点不到。
+    pub bounds_px: (f32, f32, f32, f32),
+    /// 这块屏的缩放比（1.0 = 100%）。把配置里的逻辑像素厚度换算成物理像素用。
+    pub scale: f32,
     /// 系统的 `HMONITOR`（拿来和 `MonitorFromPoint` 的结果比对）。
     pub handle: isize,
     /// GDI 设备名，形如 `\\.\DISPLAY1`（认「哪台是内置屏」要用它）。
@@ -431,6 +440,13 @@ unsafe extern "system" fn collect(
             (screen.right - screen.left) as f32 / scale,
             (screen.bottom - screen.top) as f32 / scale,
         ),
+        bounds_px: (
+            screen.left as f32,
+            screen.top as f32,
+            (screen.right - screen.left) as f32,
+            (screen.bottom - screen.top) as f32,
+        ),
+        scale,
         handle: monitor.0 as isize,
     });
     BOOL(1)

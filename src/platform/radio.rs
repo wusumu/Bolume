@@ -17,7 +17,9 @@
 //! `panic=abort` 直接崩。所以这里**每个调用都先在本线程初始化 MTA 套间**，
 //! 并且调用方要用真正的 `std::thread::spawn`（不是 gpui 线程池）来跑。
 
-use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice};
+use windows::Devices::Bluetooth::{
+    BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice,
+};
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Networking::Connectivity::NetworkInformation;
@@ -281,39 +283,238 @@ fn wifi_ipv4(profile: &windows::Networking::Connectivity::ConnectionProfile) -> 
     None
 }
 
-/// 处于「已连接」状态的蓝牙设备名。
+/// 一条蓝牙端点：名字和「连没连」都取系统蓝牙那一份 ——
+/// 系统设置「蓝牙和其他设备」那一页列的就是它。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BtEndpoint {
+    /// 系统给的名字。
+    pub name: String,
+    /// 现在真的连着（逐台问的 `ConnectionStatus()`）。
+    pub connected: bool,
+    /// 走 BLE 报上来的。BT 鼠标 / 键盘基本都在这里。
+    pub le: bool,
+}
+
+/// 候选设备：`DeviceInformation` 的一条，还没问过「连没连」。
+struct Candidate {
+    id: windows::core::HSTRING,
+    name: String,
+    le: bool,
+    /// 系统里有配对记录（系统设置那一页列的就是这批）。
+    paired: bool,
+    /// 枚举时它落在「已连接」那张 AQS 表里。逐台问不到状态时拿它兜底。
+    listed_connected: bool,
+}
+
+/// 系统 AEP 里登记过的蓝牙设备：经典（BR/EDR）与 BLE 各查一遍。
 ///
-/// 走 `BluetoothDevice::GetDeviceSelectorFromConnectionStatus(Connected)` 的 AQS，
-/// 比枚举全部配对设备再逐个查状态快得多（配对设备多的机器上差好几百毫秒）。
-fn connected_bluetooth_names() -> Vec<String> {
-    let Ok(selector) =
-        BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected)
-    else {
-        return Vec::new();
+/// **两条协议必须都查**：`BluetoothDevice` 只管经典，`BluetoothLEDevice` 管 BLE。
+/// 以前只查经典那一条，于是蓝牙鼠标 / 键盘（HID，几乎都走 HOGP/BLE）永远列不出来 ——
+/// 「系统设置里看得见、托盘提示里没有」。
+///
+/// 每条协议跑两张表，按 `Id` 去重（同一条记录常同时命中两张）：
+/// 1. 已配对 —— 系统设置「蓝牙和其他设备」列的就是这批，鼠标键盘都在这里；
+/// 2. 已连接 —— 再兜一层（连着但配对记录丢了的情况）。
+///
+/// **不要加 `GetDeviceSelectorFromPairingState(false)`**（未配对那批）：实测
+/// `FindAllAsyncAqsFilter` 走到那张表上会**触发蓝牙发现**，本机跑了 2 分钟还没回来，
+/// 放在 12 秒一轮的刷新里等于把后台线程钉死。未配对的设备本来也不可能出现在
+/// 「已连接」名单里，不值得为它付这个代价。
+fn candidates() -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    for le in [false, true] {
+        let selectors: [windows::core::Result<windows::core::HSTRING>; 2] = if le {
+            [
+                BluetoothLEDevice::GetDeviceSelectorFromPairingState(true),
+                BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(
+                    BluetoothConnectionStatus::Connected,
+                ),
+            ]
+        } else {
+            [
+                BluetoothDevice::GetDeviceSelectorFromPairingState(true),
+                BluetoothDevice::GetDeviceSelectorFromConnectionStatus(
+                    BluetoothConnectionStatus::Connected,
+                ),
+            ]
+        };
+        for (index, selector) in selectors.into_iter().enumerate() {
+            let Ok(selector) = selector else { continue };
+            let (paired, listed_connected) = if index == 0 { (true, false) } else { (false, true) };
+            let list = DeviceInformation::FindAllAsyncAqsFilter(&selector)
+                .ok()
+                .and_then(|operation| operation.join().ok());
+            let Some(list) = list else { continue };
+            for index in 0..list.Size().unwrap_or(0) {
+                let Ok(device) = list.GetAt(index) else { continue };
+                let Ok(id) = device.Id() else { continue };
+                // 已配对那张表先跑，同一个 Id 后面的表只补标记、不重复收。
+                if let Some(known) = out.iter_mut().find(|known| known.id == id) {
+                    known.paired |= paired;
+                    known.listed_connected |= listed_connected;
+                    continue;
+                }
+                let name = device.Name().map(|name| name.to_string()).unwrap_or_default();
+                out.push(Candidate {
+                    id,
+                    name: name.trim().to_string(),
+                    le,
+                    paired,
+                    listed_connected,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// 逐台问「现在连着没有」，名字也顺手取系统的。
+///
+/// 不能只看 AQS 里的 `System.Devices.Aep.IsConnected`：经典 HID 设备上它是旧值
+/// （鼠标明明连着、属性还是 False），系统设置那一页看的是逐台 `ConnectionStatus()`，
+/// 所以那边看得见、这边看不见。这里按同一套判；问不到状态时退回 AQS 的说法。
+fn resolve(candidate: Candidate) -> Option<BtEndpoint> {
+    let (stack_name, status) = if candidate.le {
+        le_state(&candidate.id)
+    } else {
+        classic_state(&candidate.id)
     };
-    let Some(list) = DeviceInformation::FindAllAsyncAqsFilter(&selector)
+    // 名字**只认系统蓝牙那一份**（`BluetoothDevice` / `BluetoothLEDevice::Name()`，
+    // 就是系统设置页上显示的那个名字）。AEP 那条 `DeviceInformation.Name()` 只是
+    // 枚举缓存，个别驱动上会空、或者是改名前的旧值，只有前者读不到时才拿来兜底。
+    let name = clean_name(stack_name)
+        .or_else(|| clean_name(Some(candidate.name)))
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    Some(BtEndpoint {
+        name,
+        connected: status.unwrap_or(candidate.listed_connected),
+        le: candidate.le,
+    })
+}
+
+/// 去掉首尾空白，空的当没有。
+fn clean_name(name: Option<String>) -> Option<String> {
+    name.map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// 问一台 BLE 设备：名字 + 连接状态。问不到就是 `(None, None)`。
+fn le_state(id: &windows::core::HSTRING) -> (Option<String>, Option<bool>) {
+    let Some(device) = BluetoothLEDevice::FromIdAsync(id)
         .ok()
-        .and_then(|op| op.join().ok())
+        .and_then(|operation| operation.join().ok())
     else {
-        return Vec::new();
+        return (None, None);
     };
-    let mut names = Vec::new();
-    for index in 0..list.Size().unwrap_or(0) {
-        let Ok(device) = list.GetAt(index) else {
-            continue;
-        };
-        let Ok(name) = device.Name() else {
-            continue;
-        };
-        let name = name.to_string();
-        let name = name.trim();
-        // 有些 BLE 设备只报 MAC、或者干脆空名字，摆出来没意义。
-        if name.is_empty() {
+    (
+        device.Name().ok().map(|name| name.to_string()),
+        device
+            .ConnectionStatus()
+            .ok()
+            .map(|status| status == BluetoothConnectionStatus::Connected),
+    )
+}
+
+/// 问一台经典设备：名字 + 连接状态。问不到就是 `(None, None)`。
+fn classic_state(id: &windows::core::HSTRING) -> (Option<String>, Option<bool>) {
+    let Some(device) = BluetoothDevice::FromIdAsync(id)
+        .ok()
+        .and_then(|operation| operation.join().ok())
+    else {
+        return (None, None);
+    };
+    (
+        device.Name().ok().map(|name| name.to_string()),
+        device
+            .ConnectionStatus()
+            .ok()
+            .map(|status| status == BluetoothConnectionStatus::Connected),
+    )
+}
+
+/// 同一个名字只留一条：双模设备（耳机、部分鼠标）经典和 LE 会各报一条。
+/// 已经有一条时，**连着的那条赢**（先收到的那条可能恰好是没连的那半边）。
+fn push_unique(out: &mut Vec<BtEndpoint>, endpoint: BtEndpoint) {
+    if let Some(known) = out
+        .iter_mut()
+        .find(|known| known.name.eq_ignore_ascii_case(&endpoint.name))
+    {
+        if endpoint.connected && !known.connected {
+            *known = endpoint;
+        }
+        return;
+    }
+    out.push(endpoint);
+}
+
+/// 系统 AEP 里能看到的蓝牙端点。`only_connected` 为真时只留真的连着的。
+fn bt_endpoints(only_connected: bool) -> Vec<BtEndpoint> {
+    let mut out: Vec<BtEndpoint> = Vec::new();
+    for candidate in candidates() {
+        // 只念「已连接」的时候不碰未配对的那批：它们不可能连着，
+        // 每台都要跑一次 `FromIdAsync`，白白拖慢 12 秒一轮的刷新。
+        if only_connected && !candidate.paired && !candidate.listed_connected {
             continue;
         }
-        names.push(name.to_string());
+        let Some(endpoint) = resolve(candidate) else { continue };
+        if only_connected && !endpoint.connected {
+            continue;
+        }
+        push_unique(&mut out, endpoint);
     }
-    names
+    out
+}
+
+/// 处于「已连接」状态的蓝牙设备名（鼠标、耳机、手柄…）。
+pub fn connected_bluetooth_names() -> Vec<String> {
+    bt_endpoints(true)
+        .into_iter()
+        .map(|endpoint| endpoint.name)
+        .collect()
+}
+
+/// 探针：把「已连接 / 全部」两轮查询的原始结果打出来，用来查「某台设备为什么没列出来」。
+pub fn dump_bt_endpoints() -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (title, only_connected) in [("已连接", true), ("全部登记", false)] {
+        let start = std::time::Instant::now();
+        let list = bt_endpoints(only_connected);
+        let _ = writeln!(
+            out,
+            "── {title}：{} 条（{} ms）",
+            list.len(),
+            start.elapsed().as_millis()
+        );
+        for endpoint in &list {
+            let _ = writeln!(
+                out,
+                "   [{}] {}（连着={}）",
+                if endpoint.le { "LE" } else { "经典" },
+                endpoint.name,
+                endpoint.connected
+            );
+        }
+    }
+    // 再打一遍 AQS 原始候选：万一逐台问不到状态（驱动没起、设备刚睡），
+    // 这里能看出「系统到底登记了几条、叫什么的」。
+    let start = std::time::Instant::now();
+    let raw = candidates();
+    let _ = writeln!(out, "── AQS 候选：{} 条（{} ms）", raw.len(), start.elapsed().as_millis());
+    for candidate in &raw {
+        let _ = writeln!(
+            out,
+            "   [{}] {:?}（配对={} / AQS 说连着={}）",
+            if candidate.le { "LE" } else { "经典" },
+            candidate.name,
+            candidate.paired,
+            candidate.listed_connected
+        );
+    }
+    out
 }
 
 // ---------- 移动热点 ----------
@@ -467,4 +668,55 @@ pub fn set_hotspot_in_process(enabled: bool) -> bool {
     // 用 join() 一直等到系统落地，再回读状态 —— 返回的那个枚举不直接采信。
     let _ = action.ok().and_then(|action| action.join().ok());
     tethering_state(&manager).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(name: &str, connected: bool, le: bool) -> BtEndpoint {
+        BtEndpoint {
+            name: name.to_string(),
+            connected,
+            le,
+        }
+    }
+
+    #[test]
+    fn blank_names_are_dropped() {
+        assert_eq!(clean_name(Some("  MX Master 3S \n".to_string())), Some("MX Master 3S".to_string()));
+        assert_eq!(clean_name(Some(String::new())), None);
+        assert_eq!(clean_name(Some("   ".to_string())), None);
+        assert_eq!(clean_name(None), None);
+    }
+
+    #[test]
+    fn same_name_lists_once() {
+        // 双模耳机：经典那半边没连、LE 那半边连着 —— 只留一条，且必须是连着的那条。
+        let mut out = Vec::new();
+        push_unique(&mut out, endpoint("WH-1000XM5", false, false));
+        push_unique(&mut out, endpoint("WH-1000XM5", true, true));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].connected);
+        assert!(out[0].le);
+    }
+
+    #[test]
+    fn connected_side_wins_regardless_of_order() {
+        let mut out = Vec::new();
+        push_unique(&mut out, endpoint("MX Master 3S", true, true));
+        push_unique(&mut out, endpoint("MX Master 3S", false, false));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].connected);
+        assert!(out[0].le);
+    }
+
+    #[test]
+    fn different_names_all_kept() {
+        let mut out = Vec::new();
+        push_unique(&mut out, endpoint("MX Master 3S", true, true));
+        push_unique(&mut out, endpoint("AirPods Pro", false, false));
+        assert_eq!(out.len(), 2);
+        assert!(!out[1].connected);
+    }
 }

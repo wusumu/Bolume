@@ -218,6 +218,11 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|arg| arg == "--probe-bt-list") {
+        probe::run_bt_list();
+        return;
+    }
+
     if args.iter().any(|arg| arg == "--probe-radio") {
         probe::run_radio();
         return;
